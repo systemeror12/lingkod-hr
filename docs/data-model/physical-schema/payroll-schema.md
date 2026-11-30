@@ -168,9 +168,11 @@ sec. 7. It matches each stretch of an Employee's Personnel salary facts to the
 salary schedule in effect on those dates, and returns `INDETERMINATE`, with
 reasons, for a missing fact, an unsupported pay basis, or a missing schedule or
 rate. The salary calculator does not prorate a partial month of a
-monthly-paid Employee: no rule is recorded for that case, and it blocks until
-an authority is found
-([authorities](../../research/partial-month-basic-salary-authorities.md)).
+monthly-paid Employee. Only the first paid day is recorded: the date of
+actual assumption (ORAOHRA sec. 23). The divisor, paid days, last paid day,
+and rounding are not recorded, so the case blocks until an authority is found
+([authorities](../../research/partial-month-basic-salary-authorities.md);
+[components](../../research/partial-month-component-authorities.md)).
 
 ---
 
@@ -1396,8 +1398,10 @@ snapshot froze for every date of the month. No contribution kind is required
 to freeze a snapshot, so every case the recorded rules do not settle is a
 blocking exception on the Employee and no line: no version in effect on every
 date, a version that changes inside the month, service for only part of the
-month, a GSIS base above the AMC limit, where RA 8291 sets another member
-share (research open question 3), and a share that is not whole centavos.
+month (no recorded rule settles every contribution's base and month;
+[components](../../research/partial-month-component-authorities.md)), a GSIS
+base above the AMC limit, where RA 8291 sets another member share (research
+open question 3), and a share that is not whole centavos.
 With no basic salary line, none writes anything, because basic salary's
 own exception already blocks the Employee. A blocked result keeps no
 contribution line, as it keeps no Payroll Line (section 7).

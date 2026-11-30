@@ -1096,7 +1096,7 @@ For plantilla personnel, the system shall use:
 - step-increment actions;
 - statutory and special-law adjustments.
 
-Basic salary for a monthly-paid Employee who assumes duty or separates inside a calendar month has no recorded rule. No national authority found fixes its divisor, paid days, first and last paid day, or rounding. Until one is recorded, the system shall give that Employee a blocking exception and create no Payroll Line ([authorities](research/partial-month-basic-salary-authorities.md)).
+Basic salary for a monthly-paid Employee who assumes duty or separates inside a calendar month has no complete recorded rule. Salary starts on the date of actual assumption to duty shown in the Certification of Assumption to Duty (ORAOHRA sec. 23). No national authority found fixes the divisor, paid days, last paid day, or rounding. Until one is recorded, the system shall give that Employee a blocking exception and create no Payroll Line. PERA and the GSIS, PhilHealth, Pag-IBIG, and Employees' Compensation contributions for that month also block. The PhilHealth base is the fixed basic rate. Employees' Compensation is due for both the month of assumption and the month of separation ([authorities](research/partial-month-basic-salary-authorities.md); [components](research/partial-month-component-authorities.md)).
 
 ## PAY-003 Compensation components
 

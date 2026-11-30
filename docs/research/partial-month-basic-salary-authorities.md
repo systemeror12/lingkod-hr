@@ -8,6 +8,8 @@
 
 ## Decision
 
+> **Update (2026-11-28, [#727][i727]):** the first paid day is now settled. ORAOHRA sec. 23 makes the date of actual assumption to duty the basis for paying salary. The other points still block. See [partial-month-component-authorities.md](partial-month-component-authorities.md), which also covers PERA and the GSIS, PhilHealth, Pag-IBIG, and EC bases.
+
 **Blocking.** No national authority found fixes how the basic salary of a monthly-paid Employee is prorated for a partial month of service. Four points [#622][i622] needs are unsettled: the divisor, the paid days, the first and last paid day, and rounding. No source read says whether a mid-month start and a mid-month separation follow one rule.
 
 Until a rule is found, [#621][i621] keeps its blocking exception and creates no Payroll Line for such an Employee. [#622][i622] cannot be built from this record. The one route the sources name is [BC No. 2019-1, sec. 6.0](#sources-used): a case the circular does not cover is referred to the DBM for resolution.
@@ -32,7 +34,7 @@ None of them states a partial-month rule.
 |---|---|---|
 | Divisor: 22, working days in the actual month, 30, calendar days, or other | 22 is the national divisor for the daily wage rate (R1, R3), the leave-without-pay formula (R7), and leave monetization and terminal leave (R8). The LWOP formula used calendar days in the 1999 text quoted by Resolution No. 1400454 until 2014 (R7 note). No source applies any divisor to a partial month of a monthly-paid Employee. | No authority found (blocks #622) |
 | Paid days: working days or calendar days | Not addressed. The 22-day base excludes Saturdays and Sundays (R6). No source says whether a weekday holiday inside the base is paid, or how a partial month is counted. | No authority found (blocks #622) |
-| First paid day: appointment effectivity or assumption to duty | An appointment's effectivity is the date of its issuance (R9). Certification of assumption is due within 30 days of assumption (R10). No source ties the first day of salary to either date. | No authority found (blocks #622) |
+| First paid day: appointment effectivity or assumption to duty | An appointment's effectivity is the date of its issuance (R9). Certification of assumption is due within 30 days of assumption (R10). No source read on 2026-11-14 tied the first day of salary to either date. **Superseded 2026-11-28:** ORAOHRA sec. 23 makes the date of actual assumption the basis for paying salary ([partial-month-component-authorities.md](partial-month-component-authorities.md), A1). | National (since 2026-11-28) |
 | Last paid day on separation | Not addressed by any source read. The ORAOHRA separation provisions were not read. Terminal-leave rules (R8) concern leave credits, not salary. | No authority found (blocks #622) |
 | Weekends and holidays at the boundary, such as assuming duty on Monday the 3rd when the 1st and 2nd are a weekend | MC 41 sec. 33 is an absence rule for a day before or after a weekend or holiday (R11). It does not govern the first or last day of service. R6 says non-working days keep their salary in the LWOP context. Neither says whether a non-working day inside a partial month is paid. | No authority found (blocks #622) |
 | Same rule for a mid-month start and a mid-month separation | Not addressed. | No authority found (blocks #622) |
@@ -86,14 +88,14 @@ The weekdays were checked with `node -e`. Holiday status for these dates was not
 |---|---|---|
 | Divisor for a partial month of a monthly-paid Employee | #622 | A DBM or CSC issuance, a COA decision, or the GAAM Volume I text |
 | Paid days, and whether non-working days inside a partial month are paid | #622 | The same |
-| First paid day: appointment effectivity or assumption to duty | #622 | A DBM or CSC issuance on the start of salary; a COA decision |
-| Last paid day on separation | #622 | ORAOHRA separation provisions (not read); DBM or COA |
+| First paid day: appointment effectivity or assumption to duty | Settled 2026-11-28 by ORAOHRA sec. 23 ([#727][i727]) | — |
+| Last paid day on separation | #622 | DBM or COA. The ORAOHRA separation provisions were read for [#727][i727] and hold no salary rule |
 | Rounding | #622 | The same as the divisor |
 | Whether a mid-month start and a mid-month separation follow one rule | #622 | The same |
 | GAAM Volume I, instituted by COA Circular No. 91-368 | #622, if it holds the rule | The official Volume I text; no official copy was located |
 | COA decisions on assumption or separation mid-month | #622 | The COA decisions database; none located |
 | CSC MC No. 14, s. 1999, and MC No. 24, s. 1999 | No block found; they amend MC 41 secs. 33 and 56 | Their official texts; known here only through Resolution No. 1400454 |
-| ORAOHRA pages beyond those read (scan read: pp. 1–6 and 10–13 of 122) | #622, if it sets a salary start or a services-rendered rule | Reading the rest of the scan |
+| ORAOHRA pages beyond those read (scan read: pp. 1–6 and 10–13 of 122) | Closed by [#727][i727]: sec. 23 sets the salary start; no other salary rule found | — |
 | Revised Administrative Code (Act No. 2657) compensation provisions | #622, if it holds a partial-month rule | An official text; none located |
 
 ## Sources used
@@ -111,10 +113,10 @@ Every source below was opened and read in this session on 2026-11-14. Full regis
 
 ### Not opened
 
-- COA Circular No. 2023-004 (documentary requirements, including first salary). Documentary, not computation.
+- COA Circular No. 2023-004 (documentary requirements, including first salary). Documentary, not computation. Read later for [#727][i727] (A3 there).
 - DBM BC No. 2002-2 (fractional daily allowances). Search snippet only. Allowances, not basic salary.
 - DBM NBC No. 591 (new-hire rule). The guessed URL returned an error page. Its content is the same as NBC 601 item 5.1.4, which was read.
-- EO No. 258 (salaries of newly appointed personnel while approval is pending). Title only.
+- EO No. 258 (salaries of newly appointed personnel while approval is pending). Title only. Read later for [#727][i727] (A12 there); it states no computation.
 - LBC No. 54 (1994). Local governments, out of scope.
 
 ### Secondary only, not cited
@@ -156,3 +158,4 @@ Verified 2026-11-14. Each entry was read in this session. A scanned PDF with no 
 [i613]: https://github.com/systemeror12/lingkod-hr/issues/613
 [i621]: https://github.com/systemeror12/lingkod-hr/issues/621
 [i622]: https://github.com/systemeror12/lingkod-hr/issues/622
+[i727]: https://github.com/systemeror12/lingkod-hr/issues/727
