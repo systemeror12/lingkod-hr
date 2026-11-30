@@ -768,6 +768,7 @@ it.skipIf(!enabled)(
       // Payroll cannot accept the first submission yet, then accepts as usual.
       let unavailable = true;
       const flaky = {
+        handoffsInTransaction: payroll.handoffsInTransaction.bind(payroll),
         acceptInTransaction: (
           transaction: Prisma.TransactionClient,
           submission: Parameters<PayrollInputsService['acceptInTransaction']>[1],
@@ -821,13 +822,17 @@ it.skipIf(!enabled)(
       );
       await expectUncertified(retried.id);
       expect(await inputsFor(retried.id)).toHaveLength(0);
-      expect(await reading.certify(hr, retried.id, { certifiedMinutes: 45 })).toMatchObject({
+      const certified = await reading.certify(hr, retried.id, { certifiedMinutes: 45 });
+      expect(certified).toMatchObject({
         status: 'CERTIFIED',
         compensationMethod: 'OVERTIME_PAY',
         certifiedMinutes: 45,
       });
       const [sent] = await inputsFor(retried.id);
       expect(await inputsFor(retried.id)).toHaveLength(1);
+      // The record reads the input Payroll accepted and its status, without payroll.inputs.read.
+      expect(hr.permissions.some(({ code }) => code.startsWith('payroll.'))).toBe(false);
+      expect(certified.payrollInput).toEqual({ id: sent?.id, status: 'PENDING' });
       // Quantities, classification, and provenance; never an amount.
       expect(sent).toMatchObject({
         employeeId,
@@ -889,6 +894,31 @@ it.skipIf(!enabled)(
       expect((await certifiedEvents(duplicate.id))[0]?.metadata).toMatchObject({
         payrollInputId: reused[0]?.id,
       });
+
+      // The register reads Payroll's live status: a later change in Payroll,
+      // here a void cancelling the input, shows, and a record certification has
+      // not sent one for reads null even when Payroll holds an input under its key.
+      await admin.$transaction(async (transaction) => {
+        // A fixture write standing in for Payroll's own void.
+        await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+        await transaction.payrollInput.update({
+          where: { id: sent!.id },
+          data: { status: 'CANCELLED', sourceCorrectionKey: `void:${sent!.id}` },
+        });
+      });
+      const reader: RequestContext = {
+        ...hr,
+        permissions: [
+          ...hr.permissions,
+          { code: 'overtime.authorities.read', scopePolicy: 'AGENCY' },
+        ],
+      };
+      const register = await reading.listForAuthority(reader, authorityId);
+      const registered = (recordId: string) =>
+        register.employees[0]?.records.find(({ id }) => id === recordId)?.payrollInput;
+      expect(registered(retried.id)).toEqual({ id: sent?.id, status: 'CANCELLED' });
+      expect(registered(duplicate.id)).toEqual({ id: reused[0]?.id, status: 'PENDING' });
+      expect(registered(conflicting.id)).toBeNull();
     } finally {
       await cleanupAttendanceOvertime(fixture);
       await admin.$disconnect();

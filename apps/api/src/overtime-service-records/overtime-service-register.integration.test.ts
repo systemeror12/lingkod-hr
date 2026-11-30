@@ -123,6 +123,8 @@ it.skipIf(!enabled)(
                 actualMinutes: 60,
                 certifiedMinutes: 45,
                 submitBlockedReason: null,
+                // A COC authority sends nothing to Payroll.
+                payrollInput: null,
               },
             ],
           },

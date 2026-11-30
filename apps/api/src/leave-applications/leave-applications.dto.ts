@@ -277,6 +277,7 @@ export class LeaveCancellationEffectDto {
   readonly ownerStatus: string;
   readonly payrollAdjustmentId: string | null;
   readonly attendanceHandoff: LeaveCancellationEffectSummary['attendanceHandoff'];
+  readonly payrollHandoff: LeaveCancellationEffectSummary['payrollHandoff'];
 
   constructor(effect: LeaveCancellationEffectSummary) {
     this.id = effect.id;
@@ -286,6 +287,7 @@ export class LeaveCancellationEffectDto {
     this.ownerStatus = effect.ownerStatus;
     this.payrollAdjustmentId = effect.payrollAdjustmentId;
     this.attendanceHandoff = effect.attendanceHandoff;
+    this.payrollHandoff = effect.payrollHandoff;
   }
 }
 

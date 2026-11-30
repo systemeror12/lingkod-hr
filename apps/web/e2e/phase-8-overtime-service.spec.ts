@@ -139,6 +139,17 @@ async function grantServicePermissions(
   });
 }
 
+/** An overtime-pay week after the COC one, so their Attendance Periods never overlap. */
+const PAY_WEEK = {
+  compensationMethod: 'OVERTIME_PAY',
+  workDateFrom: '2026-03-16',
+  workDateTo: '2026-03-20',
+  lockedDays: [
+    { workDate: '2026-03-16', weekday: 1, outsideScheduleMinutes: 120 },
+    { workDate: '2026-03-18', weekday: 3, outsideScheduleMinutes: 90 },
+  ],
+} as const;
+
 /**
  * An APPROVED authority covering Alex Rivera over one week in March, and locked Attendance for
  * two of its dates. Approval and Attendance locking have their own journeys; this one starts
@@ -148,7 +159,22 @@ async function seedApprovedAuthorityWithLockedAttendance(
   admin: PrismaClient,
   agencyId: string,
   authorityNo: string,
-): Promise<void> {
+  week: {
+    compensationMethod: 'COC' | 'OVERTIME_PAY';
+    workDateFrom: string;
+    workDateTo: string;
+    lockedDays: ReadonlyArray<{
+      workDate: string;
+      weekday: number;
+      outsideScheduleMinutes: number;
+    }>;
+  } = {
+    compensationMethod: 'COC',
+    workDateFrom: WORK_DATE_FROM,
+    workDateTo: WORK_DATE_TO,
+    lockedDays: LOCKED_DAYS,
+  },
+): Promise<{ authorityId: string; employeeId: string }> {
   const employee = await admin.employee.findFirstOrThrow({
     where: { agencyId, employeeNumber: 'E2E-0001' },
     select: { id: true, currentServiceSegment: { select: { organizationUnitId: true } } },
@@ -170,9 +196,10 @@ async function seedApprovedAuthorityWithLockedAttendance(
       requestingUnitId: unitId,
       authorityNo,
       purpose: 'Digitize the March accession registers.',
-      workDateFrom: new Date(WORK_DATE_FROM),
-      workDateTo: new Date(WORK_DATE_TO),
-      compensationMethod: 'COC',
+      workDateFrom: new Date(week.workDateFrom),
+      workDateTo: new Date(week.workDateTo),
+      compensationMethod: week.compensationMethod,
+      fundingReference: week.compensationMethod === 'OVERTIME_PAY' ? 'GAA 2026 MOOE' : null,
       status: 'DRAFT',
     },
   });
@@ -204,8 +231,8 @@ async function seedApprovedAuthorityWithLockedAttendance(
       data: {
         agencyId,
         code: `E2E-OT-${authorityNo}`,
-        dateFrom: new Date(WORK_DATE_FROM),
-        dateTo: new Date(WORK_DATE_TO),
+        dateFrom: new Date(week.workDateFrom),
+        dateTo: new Date(week.workDateTo),
         status: 'FINALIZED',
       },
     });
@@ -237,7 +264,7 @@ async function seedApprovedAuthorityWithLockedAttendance(
         reconciliation: { source: 'E2E_OVERTIME_SERVICE_FIXTURE' },
       },
     });
-    for (const locked of LOCKED_DAYS) {
+    for (const locked of week.lockedDays) {
       const rule = await transaction.workScheduleDayRule.findFirstOrThrow({
         where: {
           agencyId,
@@ -293,6 +320,7 @@ async function seedApprovedAuthorityWithLockedAttendance(
       });
     }
   });
+  return { authorityId: authority.id, employeeId: employee.id };
 }
 
 test('records, submits, certifies, and declines overtime service in the authority Form', async ({
@@ -494,6 +522,153 @@ test('records, submits, certifies, and declines overtime service in the authorit
   await expect(ui.getByRole('alert').filter({ hasText: 'could not refresh' })).toHaveCount(0);
   await ui.unroute('**/service-records', failReload);
   expect(failedReloads).toBe(1);
+
+  await ui.context().close();
+});
+
+test('certifies overtime pay and reads the Payroll Input status Payroll reports', async ({
+  page,
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await signIn(page, MARISOL_EMAIL, { fresh: true });
+  const officer = await inviteHrAdministrator(browser, page, 'Overtime Pay Officer');
+  const authorityNo = `OT-PAY-${Date.now()}`;
+  const { authorityId, employeeId } = await withAdmin(async (admin) => {
+    await grantServicePermissions(admin, officer.agencyId, officer.membershipId);
+    return seedApprovedAuthorityWithLockedAttendance(
+      admin,
+      officer.agencyId,
+      authorityNo,
+      PAY_WEEK,
+    );
+  });
+
+  // Recording and submitting have their own journey above; this one starts at certification.
+  const ui = officer.page;
+  const headers = { origin: new URL(ui.url()).origin };
+  const agencyBase = `/api/v1/agencies/${officer.agencyId}`;
+  const submitted: Record<string, string> = {};
+  for (const { workDate } of PAY_WEEK.lockedDays) {
+    const recorded = await apiBody<{ id: string }>(
+      await ui.request.post(`${agencyBase}/overtime-service-records`, {
+        headers,
+        data: {
+          overtimeAuthorityId: authorityId,
+          employeeId,
+          workDate,
+          claimedHours: '1.5',
+          accomplishment: `Digitized the registers on ${workDate}.`,
+        },
+      }),
+    );
+    await apiBody(
+      await ui.request.post(`${agencyBase}/overtime-service-records/${recorded.id}/submit`, {
+        headers,
+      }),
+    );
+    submitted[workDate] = recorded.id;
+  }
+  // The officer reads the status from the Overtime record, not from Payroll's own list.
+  expect((await ui.request.get(`${agencyBase}/payroll-inputs`, { headers })).status()).toBe(403);
+
+  // Payroll already holds a different input under the Mar 18 record's key, so it refuses that
+  // certification for good.
+  const conflicting = await withAdmin((admin) =>
+    admin.$transaction(async (transaction) => {
+      // A fixture row standing in for an earlier, different submission under the same key.
+      await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+      return transaction.payrollInput.create({
+        data: {
+          agencyId: officer.agencyId,
+          employeeId,
+          sourceModule: 'OVERTIME',
+          inputKind: 'OVERTIME_HOURS',
+          sourceKey: `overtime-service-record:${submitted['2026-03-18']}`,
+          sourceType: 'OvertimeServiceRecord',
+          sourceId: submitted['2026-03-18']!,
+          effectiveDate: new Date('2026-03-18'),
+          quantity: '1',
+          status: 'PENDING',
+          payloadSnapshot: { quantityUnit: 'MINUTE', certifiedMinutes: 1 },
+          payloadHash: 'e2e-conflicting-overtime-pay',
+        },
+        select: { id: true },
+      });
+    }),
+  );
+
+  const openService = async () => {
+    await ui.goto('/overtime-authorities');
+    await ui.getByLabel('Search authority, purpose, or Employee').fill(authorityNo);
+    await ui.getByRole('button', { name: authorityNo, exact: true }).click();
+    await expect(ui.getByRole('heading', { level: 2, name: authorityNo })).toBeVisible();
+    await ui.getByRole('tab', { name: 'Service' }).click();
+  };
+  await openService();
+  const group = ui.getByRole('region', { name: 'Service of Alex Rivera' });
+  const row = (label: string) => group.getByRole('row').filter({ hasText: label }).first();
+  const status = (label: string) => row(label).locator('th, td').nth(1);
+  const certify = async (label: string, minutes: string) => {
+    await row(label)
+      .getByRole('button', { name: `Certify service on ${label}` })
+      .click();
+    const form = group.getByRole('form', { name: `Certify service on ${label}` });
+    await form.getByLabel('Certified minutes, net of breaks').fill(minutes);
+    await form.getByRole('button', { name: 'Certify service' }).click();
+  };
+
+  // A blocking refusal from Payroll says so, and nothing is certified.
+  await certify('Mar 18, 2026', '60');
+  await expect(
+    ui.getByRole('alert').filter({
+      hasText:
+        'Payroll refused, blocking: Payroll did not accept the overtime pay for 2026-03-18 (PAYROLL_INPUT_SOURCE_KEY_CONFLICT): The source key already names a Payroll Input with a different payload. The service was not certified.',
+    }),
+  ).toBeVisible();
+  await expect(status('Mar 18, 2026')).toHaveText('For certification');
+
+  // Deciding overtime pay sends it to Payroll, and the row reads the input and Payroll's status.
+  await certify('Mar 16, 2026', '90');
+  await expect(
+    ui.getByRole('status').filter({ hasText: 'The service on Mar 16, 2026 was certified.' }),
+  ).toBeVisible();
+  const input = await withAdmin((admin) =>
+    admin.payrollInput.findFirstOrThrow({
+      where: { sourceKey: `overtime-service-record:${submitted['2026-03-16']}` },
+      select: { id: true, status: true },
+    }),
+  );
+  expect(input.status).toBe('PENDING');
+  await expect(status('Mar 16, 2026')).toContainText('Certified');
+  await expect(status('Mar 16, 2026')).toContainText('Payroll Pending');
+  await expect(status('Mar 16, 2026')).toContainText(`Payroll Input ${input.id}`);
+  await expect(status('Mar 16, 2026')).toContainText(
+    'Payroll accepted it; no payroll has used it yet.',
+  );
+
+  // The status is Payroll's live one: once Payroll cancels the input, the row says so.
+  await withAdmin((admin) =>
+    admin.$transaction(async (transaction) => {
+      // A fixture write standing in for Payroll's own void.
+      await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+      await transaction.payrollInput.update({
+        where: { id: input.id },
+        data: { status: 'CANCELLED', sourceCorrectionKey: `e2e-void:${input.id}` },
+      });
+    }),
+  );
+  await openService();
+  await expect(status('Mar 16, 2026')).toContainText('Payroll Cancelled');
+  await expect(status('Mar 16, 2026')).toContainText(`Payroll Input ${input.id}`);
+  // Leave no pending input of the fixture's for a later payroll to take up.
+  await withAdmin((admin) =>
+    admin.$transaction(async (transaction) => {
+      await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+      await transaction.payrollInput.delete({ where: { id: conflicting.id } });
+    }),
+  );
 
   await ui.context().close();
 });

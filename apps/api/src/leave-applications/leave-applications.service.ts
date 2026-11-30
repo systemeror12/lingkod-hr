@@ -28,7 +28,10 @@ import {
 } from '../attendance-posted-leave-inputs/attendance-posted-leave-inputs.types';
 import { DocumentsService } from '../documents/documents.service';
 import { MandatoryLeaveAssessmentsService } from '../mandatory-leave-assessments/mandatory-leave-assessments.service';
-import { PayrollInputsService } from '../payroll-inputs/payroll-inputs.service';
+import {
+  PayrollInputsService,
+  type PayrollInputHandoff,
+} from '../payroll-inputs/payroll-inputs.service';
 import { leaveWithoutPayWorkDates } from './leave-without-pay-work-dates';
 import {
   findLeaveCatalogueEntry,
@@ -305,6 +308,8 @@ export interface LeaveCancellationEffectSummary {
   payrollAdjustmentId: string | null;
   /** Live Attendance status of a locked handoff; ownerStatus is the status accepted at handoff. */
   attendanceHandoff: PostedLeaveHandoffStatus | null;
+  /** Live Payroll status of a Payroll effect's input; ownerStatus is Payroll's answer at apply. */
+  payrollHandoff: PayrollInputHandoff | null;
 }
 
 export interface LeaveCancellationSummary {
@@ -364,7 +369,13 @@ export interface LeavePostingSummary {
   leaveApprovalAllocationId: string;
   postedAt: string;
   postedByMembershipId: string | null;
-  effects: { effectKind: string; effectKey: string; ownerRecordId: string }[];
+  effects: {
+    effectKind: string;
+    effectKey: string;
+    ownerRecordId: string;
+    /** Live Payroll status of a `PAYROLL_INPUT` effect's input; null for other effects. */
+    payrollHandoff: PayrollInputHandoff | null;
+  }[];
 }
 
 export interface LeaveApplicationDetail {
@@ -943,7 +954,17 @@ function allocationLineSummary(record: {
   };
 }
 
-function versionSummary(record: VersionRecord): LeaveApplicationVersionSummary {
+/** The effect kinds whose owner record is a Payroll Input, posted or corrected through Payroll. */
+const PAYROLL_EFFECT_KINDS = new Set([
+  'PAYROLL_INPUT',
+  'PAYROLL_CORRECTION',
+  'PAYROLL_REPLACEMENT',
+]);
+
+function versionSummary(
+  record: VersionRecord,
+  payrollHandoffs: ReadonlyMap<string, PayrollInputHandoff>,
+): LeaveApplicationVersionSummary {
   return {
     id: record.id,
     versionNo: record.versionNo,
@@ -994,7 +1015,16 @@ function versionSummary(record: VersionRecord): LeaveApplicationVersionSummary {
         }
       : null,
     posting: record.posting
-      ? { ...record.posting, postedAt: formatDateTime(record.posting.postedAt) }
+      ? {
+          ...record.posting,
+          postedAt: formatDateTime(record.posting.postedAt),
+          effects: record.posting.effects.map((effect) => ({
+            ...effect,
+            payrollHandoff: PAYROLL_EFFECT_KINDS.has(effect.effectKind)
+              ? (payrollHandoffs.get(effect.ownerRecordId) ?? null)
+              : null,
+          })),
+        }
       : null,
     approvalSteps: record.approvalRequest.steps.map(approvalStepSummary),
   };
@@ -1085,6 +1115,7 @@ const cancellationSelect = {
 function cancellationSummary(
   record: Prisma.LeaveCancellationGetPayload<{ select: typeof cancellationSelect }>,
   handoffs: ReadonlyMap<string, PostedLeaveHandoffStatus>,
+  payrollHandoffs: ReadonlyMap<string, PayrollInputHandoff>,
 ): LeaveCancellationSummary {
   return {
     id: record.id,
@@ -1110,6 +1141,9 @@ function cancellationSummary(
         effect.effectKind === 'ATTENDANCE_LOCKED_CORRECTION'
           ? (handoffs.get(effect.ownerRecordId) ?? null)
           : null,
+      payrollHandoff: PAYROLL_EFFECT_KINDS.has(effect.effectKind)
+        ? (payrollHandoffs.get(effect.ownerRecordId) ?? null)
+        : null,
     })),
     scopes: record.scopes.map((scope) => ({
       id: scope.id,
@@ -3868,6 +3902,21 @@ export class LeaveApplicationsService implements OnModuleInit {
           .map(({ ownerRecordId }) => ownerRecordId),
       ),
     );
+    // Payroll answers for its own records; Leave keeps only what Payroll said at handoff.
+    const payrollHandoffs = new Map(
+      (
+        await this.payrollInputs.handoffsInTransaction(transaction, {
+          agencyId: context.agencyId,
+          sourceModule: 'LEAVE',
+          payrollInputIds: [
+            ...versions.flatMap(({ posting }) => posting?.effects ?? []),
+            ...cancellations.flatMap(({ effects }) => effects),
+          ]
+            .filter(({ effectKind }) => PAYROLL_EFFECT_KINDS.has(effectKind))
+            .map(({ ownerRecordId }) => ownerRecordId),
+        })
+      ).map((handoff) => [handoff.payrollInputId, handoff]),
+    );
     const application = applicationSummary(record);
     application.periods = draftPeriods.map(periodSummary);
     const currentVersion = versions.find(({ id }) => id === record.currentVersionId);
@@ -3889,9 +3938,9 @@ export class LeaveApplicationsService implements OnModuleInit {
       application,
       draftPeriods: draftPeriods.map(periodSummary),
       draftDocuments: draftDocuments.map(documentSummary),
-      versions: versions.map(versionSummary),
+      versions: versions.map((version) => versionSummary(version, payrollHandoffs)),
       cancellations: cancellations.map((cancellation) =>
-        cancellationSummary(cancellation, handoffs),
+        cancellationSummary(cancellation, handoffs, payrollHandoffs),
       ),
       history: events.map((event) => ({
         id: event.id,

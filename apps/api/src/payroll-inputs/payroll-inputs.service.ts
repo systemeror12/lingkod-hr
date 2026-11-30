@@ -71,6 +71,25 @@ export interface PayrollInputSummary {
   replacesPayrollInputId: string | null;
 }
 
+/**
+ * What Payroll reports now about one input a source module posted (#630), for
+ * the source's own workspace. A withdrawn input is done in Payroll only once
+ * `blockedPayrollPeriods` is empty; a deferred one only once its
+ * `payrollAdjustment` is no longer `OPEN`.
+ */
+export interface PayrollInputHandoff {
+  payrollInputId: string;
+  sourceKey: string;
+  status: PayrollInputStatus;
+  /**
+   * Periods whose current calculation still uses the input after it was
+   * withdrawn: each is blocked until it is returned and recalculated (#649).
+   */
+  blockedPayrollPeriods: { id: string; code: string; status: string }[];
+  /** The Payroll Adjustment that holds a deferred withdrawal of a consumed input (#650). */
+  payrollAdjustment: { id: string; status: PayrollInputDeferral['adjustmentStatus'] } | null;
+}
+
 export class PayrollInputsServiceError extends Error {
   constructor(
     message: string,
@@ -349,6 +368,95 @@ export class PayrollInputsService {
       }
     }
     throw new Error('The Payroll Input kept changing while it was withdrawn.');
+  }
+
+  /**
+   * The live handoff of each input a source module posted, by id or by source
+   * key, inside the caller's transaction (#630). The source reads its own
+   * effects with it, so its record's read permission governs, not
+   * `payroll.inputs.read`. Inputs of another source module are left out.
+   */
+  async handoffsInTransaction(
+    transaction: Prisma.TransactionClient,
+    request: {
+      agencyId: string;
+      sourceModule: PayrollInputSourceModule;
+      payrollInputIds?: readonly string[];
+      sourceKeys?: readonly string[];
+    },
+  ): Promise<PayrollInputHandoff[]> {
+    const { agencyId, sourceModule } = request;
+    const ids = [...(request.payrollInputIds ?? [])];
+    const keys = [...(request.sourceKeys ?? [])];
+    if (ids.length === 0 && keys.length === 0) return [];
+    const inputs = await transaction.payrollInput.findMany({
+      where: {
+        agencyId,
+        sourceModule,
+        OR: [{ id: { in: ids } }, { sourceKey: { in: keys } }],
+      },
+      select: { id: true, sourceKey: true, status: true },
+    });
+    if (inputs.length === 0) return [];
+    const inputIds = inputs.map(({ id }) => id);
+    const cancelledIds = inputs.filter(({ status }) => status === 'CANCELLED').map(({ id }) => id);
+    const [exceptions, causes] = await Promise.all([
+      cancelledIds.length === 0
+        ? []
+        : transaction.payrollException.findMany({
+            where: {
+              agencyId,
+              exceptionType: PAYROLL_INPUT_WITHDRAWN,
+              severity: 'BLOCKING',
+              status: 'OPEN',
+              OR: cancelledIds.map((id) => ({ details: { path: ['payrollInputId'], equals: id } })),
+            },
+            select: {
+              calculationVersion: true,
+              details: true,
+              payrollPeriod: {
+                select: { id: true, code: true, status: true, calculationVersion: true },
+              },
+            },
+          }),
+      transaction.payrollAdjustmentCause.findMany({
+        where: { agencyId, origin: 'SOURCE_CORRECTION', payrollInputId: { in: inputIds } },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        select: {
+          payrollInputId: true,
+          payrollAdjustmentId: true,
+          adjustment: { select: { status: true } },
+        },
+      }),
+    ]);
+    return inputs.map((input) => {
+      const cause = causes.find(({ payrollInputId }) => payrollInputId === input.id);
+      return {
+        payrollInputId: input.id,
+        sourceKey: input.sourceKey,
+        status: input.status as PayrollInputStatus,
+        // A recalculation moves the period to a version that no longer reads
+        // the input; a void ends the period. Either clears the block.
+        blockedPayrollPeriods: exceptions
+          .filter(
+            ({ calculationVersion, details, payrollPeriod }) =>
+              (details as { payrollInputId?: unknown }).payrollInputId === input.id &&
+              calculationVersion === payrollPeriod.calculationVersion &&
+              payrollPeriod.status !== 'VOIDED',
+          )
+          .map(({ payrollPeriod }) => ({
+            id: payrollPeriod.id,
+            code: payrollPeriod.code,
+            status: payrollPeriod.status,
+          })),
+        payrollAdjustment: cause
+          ? {
+              id: cause.payrollAdjustmentId,
+              status: cause.adjustment.status as PayrollInputDeferral['adjustmentStatus'],
+            }
+          : null,
+      };
+    });
   }
 
   /** Payroll Inputs of the acting Agency, newest first, by source module and status. */

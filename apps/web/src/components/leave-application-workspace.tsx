@@ -21,6 +21,14 @@ import { Panel } from './ui/panel';
 import { StatusTag, type StatusTone } from './ui/status-tag';
 import { RowHeader, Table, Td, Th, Tr } from './ui/table';
 import { manilaToday } from '../lib/manila-date';
+import {
+  cancellationFailureNotice,
+  correctionDisplay,
+  payrollRefusalMessage,
+  postedInputDisplay,
+  type PayrollHandoffDisplay,
+  type PayrollInputHandoff,
+} from '../lib/payroll-handoff';
 
 export interface LeaveApplicationPeriod {
   sequenceNo: number;
@@ -189,7 +197,13 @@ export interface LeaveApplicationVersion {
   posting: {
     id: string;
     postedAt: string;
-    effects: { effectKind: string; effectKey: string; ownerRecordId: string }[];
+    effects: {
+      effectKind: string;
+      effectKey: string;
+      ownerRecordId: string;
+      /** Payroll's live status of a `PAYROLL_INPUT` effect's input; null for other effects. */
+      payrollHandoff: PayrollInputHandoff | null;
+    }[];
   } | null;
   approvalSteps: LeaveApprovalStep[];
 }
@@ -210,6 +224,8 @@ export interface LeaveCancellationEffect {
   effectKey: string;
   ownerRecordId: string;
   ownerStatus: string;
+  /** Payroll's live status of a Payroll correction or replacement input; null for other effects. */
+  payrollHandoff: PayrollInputHandoff | null;
   /** Current status of a locked Attendance handoff; null for other effects. */
   attendanceHandoff: {
     correctionId: string;
@@ -417,6 +433,10 @@ function cancellationEffectLabel(effectKind: string): string {
       return 'Attendance successor input';
     case 'ATTENDANCE_LOCKED_CORRECTION':
       return 'Locked Attendance adjustment';
+    case 'PAYROLL_CORRECTION':
+      return 'Payroll correction';
+    case 'PAYROLL_REPLACEMENT':
+      return 'Replacement Payroll Input';
     default:
       return humanize(effectKind);
   }
@@ -435,6 +455,44 @@ function cancellationEffectText(effect: LeaveCancellationEffect): string {
         ? 'authorized and applied'
         : humanize(handoff.status);
   return `${cancellationEffectLabel(effect.effectKind)} · ${status} · ${handoff.correctionId}`;
+}
+
+/** Payroll's live status of a cancellation's Payroll effect, or null for any other effect. */
+function cancellationPayrollDisplay(effect: LeaveCancellationEffect): PayrollHandoffDisplay | null {
+  if (effect.effectKind === 'PAYROLL_CORRECTION') return correctionDisplay(effect.payrollHandoff);
+  if (effect.effectKind === 'PAYROLL_REPLACEMENT') return postedInputDisplay(effect.payrollHandoff);
+  return null;
+}
+
+/** A correction Payroll has not finished keeps the cancellation's Payroll side pending. */
+function payrollCorrectionPending(cancellation: LeaveCancellation): boolean {
+  return cancellation.effects.some(
+    (effect) =>
+      effect.effectKind === 'PAYROLL_CORRECTION' &&
+      correctionDisplay(effect.payrollHandoff).pending,
+  );
+}
+
+/** One Payroll effect: what it is, Payroll's live status, the input id, and what that rests on. */
+function PayrollEffect({
+  label,
+  payrollInputId,
+  display,
+}: {
+  label: string;
+  payrollInputId: string;
+  display: PayrollHandoffDisplay;
+}) {
+  return (
+    <span className="grid gap-0.5">
+      <span className="flex flex-wrap items-center gap-2">
+        <span>{label}</span>
+        <StatusTag tone={display.tone}>{display.label}</StatusTag>
+        <span>Payroll Input {payrollInputId}</span>
+      </span>
+      <span className="text-caption">{display.detail}</span>
+    </span>
+  );
 }
 
 function humanize(value: string): string {
@@ -665,7 +723,13 @@ export function LeaveApplicationWorkspace({
     });
     const value: unknown = await response.json().catch(() => null);
     if (!response.ok) {
-      throw new Error(errorMessage(value, 'The Leave Application action failed.'));
+      const code = (value as { error?: { code?: unknown } } | null)?.error?.code;
+      throw new Error(
+        payrollRefusalMessage(
+          typeof code === 'string' ? code : null,
+          errorMessage(value, 'The Leave Application action failed.'),
+        ),
+      );
     }
     return value;
   }
@@ -1123,14 +1187,18 @@ export function LeaveApplicationWorkspace({
       )) as LeaveApplicationDetail;
       setDetail(value);
       syncDraft(value);
-      const attendancePending = value.cancellations
-        .find(({ id }) => id === cancellation.id)
-        ?.effects.some(
-          ({ attendanceHandoff }) => attendanceHandoff?.status === 'FOR_AUTHORIZATION',
-        );
+      const applied = value.cancellations.find(({ id }) => id === cancellation.id);
+      const attendancePending = applied?.effects.some(
+        ({ attendanceHandoff }) => attendanceHandoff?.status === 'FOR_AUTHORIZATION',
+      );
+      const payrollPending = applied ? payrollCorrectionPending(applied) : false;
       setSuccess(
-        attendancePending
-          ? 'The Leave effects were applied. Attendance awaits HR Administrator authorization.'
+        attendancePending || payrollPending
+          ? [
+              'The Leave effects were applied.',
+              ...(attendancePending ? ['Attendance awaits HR Administrator authorization.'] : []),
+              ...(payrollPending ? ['Payroll has not finished correcting its input.'] : []),
+            ].join(' ')
           : 'The cancellation was applied.',
       );
       await refresh().catch(() => {
@@ -2035,16 +2103,24 @@ export function LeaveApplicationWorkspace({
                       <p className="m-0 text-small text-ink-muted">
                         Posted {instantLabel(currentVersion()!.posting!.postedAt)}
                       </p>
-                      {currentVersion()!.posting!.effects.map((effect) => (
-                        <p className="m-0 text-small" key={effect.effectKey}>
-                          {effect.effectKind === 'LEDGER_ENTRY'
-                            ? 'Leave Ledger Entry'
-                            : effect.effectKind === 'PAYROLL_INPUT'
-                              ? 'Payroll Input'
+                      {currentVersion()!.posting!.effects.map((effect) =>
+                        effect.effectKind === 'PAYROLL_INPUT' ? (
+                          <div className="m-0 text-small" key={effect.effectKey}>
+                            <PayrollEffect
+                              label="Leave without pay sent to Payroll"
+                              payrollInputId={effect.ownerRecordId}
+                              display={postedInputDisplay(effect.payrollHandoff)}
+                            />
+                          </div>
+                        ) : (
+                          <p className="m-0 text-small" key={effect.effectKey}>
+                            {effect.effectKind === 'LEDGER_ENTRY'
+                              ? 'Leave Ledger Entry'
                               : 'Attendance input'}{' '}
-                          · {effect.ownerRecordId}
-                        </p>
-                      ))}
+                            · {effect.ownerRecordId}
+                          </p>
+                        ),
+                      )}
                     </section>
                   ) : null}
                   {detail.cancellations.length > 0 ? (
@@ -2122,9 +2198,22 @@ export function LeaveApplicationWorkspace({
                               className="m-0 grid list-none gap-1 p-0 text-ink-muted"
                               aria-label="Applied cancellation effects"
                             >
-                              {cancellation.effects.map((effect) => (
-                                <li key={effect.id}>{cancellationEffectText(effect)}</li>
-                              ))}
+                              {cancellation.effects.map((effect) => {
+                                const payroll = cancellationPayrollDisplay(effect);
+                                return (
+                                  <li key={effect.id}>
+                                    {payroll ? (
+                                      <PayrollEffect
+                                        label={cancellationEffectLabel(effect.effectKind)}
+                                        payrollInputId={effect.ownerRecordId}
+                                        display={payroll}
+                                      />
+                                    ) : (
+                                      cancellationEffectText(effect)
+                                    )}
+                                  </li>
+                                );
+                              })}
                             </ul>
                           ) : null}
                           {cancellation.effectStatus === 'APPLIED' &&
@@ -2136,6 +2225,12 @@ export function LeaveApplicationWorkspace({
                               The Leave effects were applied and the application is cancelled.
                               Attendance is not corrected until an HR Administrator authorizes the
                               Locked Attendance adjustment.
+                            </p>
+                          ) : cancellation.effectStatus === 'APPLIED' &&
+                            payrollCorrectionPending(cancellation) ? (
+                            <p className="m-0 text-ink-muted">
+                              The Leave effects were applied and the application is cancelled.
+                              Payroll has not finished correcting its input.
                             </p>
                           ) : cancellation.effectStatus === 'APPLIED' ? (
                             <p className="m-0 text-ink-muted">
@@ -2149,9 +2244,10 @@ export function LeaveApplicationWorkspace({
                           ) : null}
                           {cancellation.lastEffectFailureCode ? (
                             <p className="m-0 text-danger" role="status">
-                              {cancellation.lastEffectFailureKind === 'RETRYABLE'
-                                ? 'The apply attempt failed. Retry the cancellation.'
-                                : 'The apply attempt is blocked. Resolve the recorded failure before retrying.'}{' '}
+                              {cancellationFailureNotice(
+                                cancellation.lastEffectFailureCode,
+                                cancellation.lastEffectFailureKind,
+                              )}{' '}
                               {humanize(cancellation.lastEffectFailureCode)}
                             </p>
                           ) : null}
