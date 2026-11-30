@@ -40,7 +40,7 @@ BC No. 2009-3 items 5.3, 6.0, 7.0, and 8.0 govern LGUs, GOCCs, and GFIs and fund
 
 ## Open questions
 
-1. **Partial month of service.** P4 grants the monthly amount for full-time service of 22 working days a month. P5 reduces it for absences and leave without pay only. No item covers an Employee who assumes duty or separates inside the month, and P10 sends uncovered cases to the DBM. The case blocks, as basic salary does ([partial-month-basic-salary-authorities.md](partial-month-basic-salary-authorities.md)).
+1. **Partial month of service.** P4 grants the monthly amount for full-time service of 22 working days a month. P5 reduces it for absences and leave without pay only. No item covers an Employee who assumes duty or separates inside the month, and P10 sends uncovered cases to the DBM. The case blocks, as basic salary does ([partial-month-basic-salary-authorities.md](partial-month-basic-salary-authorities.md)). A second search on 2026-11-28 found no PERA rule for a partial month ([partial-month-component-authorities.md](partial-month-component-authorities.md#pera)).
 2. **Part-time with days without pay.** P5 and P7 each set one case. Neither says how they combine. The case blocks.
 3. **Casual daily wage.** P6 sets ₱90.91 a day, but no recorded rule fixes how many days a casual daily wage pays in a month, as for basic salary. The case blocks.
 4. **Days without pay in an earlier month.** Under ADR 0014 a late day without pay is deducted in a later payroll. P5 computes that earlier month's PERA from all its days with basic pay, and P4 and P5 give different amounts (22 × ₱90.91 is ₱2,000.02). The difference needs the days the earlier payroll already counted, which the calculation does not read. The case blocks until that count is read.
