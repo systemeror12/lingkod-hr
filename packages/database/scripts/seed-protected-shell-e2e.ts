@@ -1089,8 +1089,13 @@ async function seed(): Promise<void> {
     await transaction.payrollMonetizationAdjustmentOutcome.deleteMany({
       where: { agencyId: agency.id },
     });
+    // phase-7-leave-applications.spec.ts posts leave without pay and phase-8-overtime-service.spec.ts
+    // certifies overtime pay; a later run's payroll must not take up their pending inputs.
     await transaction.payrollInput.deleteMany({
-      where: { agencyId: agency.id, inputKind: 'MONETIZATION_EARNING' },
+      where: {
+        agencyId: agency.id,
+        inputKind: { in: ['MONETIZATION_EARNING', 'LEAVE_WITHOUT_PAY', 'OVERTIME_HOURS'] },
+      },
     });
     await transaction.monetizationAdjustmentLine.deleteMany({ where: { agencyId: agency.id } });
     await transaction.monetizationAdjustment.deleteMany({ where: { agencyId: agency.id } });

@@ -120,7 +120,11 @@ export class OvertimeServiceRecordsService {
         orderBy: [{ workDate: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
         select: recordSelect,
       });
-      const summaries = records.map(toSummary);
+      const summaries = await this.withPayrollInputs(
+        transaction,
+        context.agencyId,
+        records.map(toSummary),
+      );
       const blocked = new Map<string, string>();
       for (const row of authority.employees) {
         const rendered = summaries
@@ -502,7 +506,38 @@ export class OvertimeServiceRecordsService {
           ...(payrollInputId ? { payrollInputId } : {}),
         },
       });
-      return readRecord(transaction, context.agencyId, recordId);
+      const [summary] = await this.withPayrollInputs(transaction, context.agencyId, [
+        await readRecord(transaction, context.agencyId, recordId),
+      ]);
+      return summary!;
+    });
+  }
+
+  /**
+   * Fill each certified `OVERTIME_PAY` record's Payroll Input from Payroll's
+   * own read, by the record's source key. Only certification sends one, so
+   * every other record keeps `null`.
+   */
+  private async withPayrollInputs(
+    transaction: Prisma.TransactionClient,
+    agencyId: string,
+    summaries: OvertimeServiceRecordSummary[],
+  ): Promise<OvertimeServiceRecordSummary[]> {
+    const paid = summaries.filter(
+      (record) => record.compensationMethod === 'OVERTIME_PAY' && record.status === 'CERTIFIED',
+    );
+    const handoffs = await this.payrollInputs.handoffsInTransaction(transaction, {
+      agencyId,
+      sourceModule: 'OVERTIME',
+      sourceKeys: paid.map(({ id }) => overtimePaySourceKey(id)),
+    });
+    const byKey = new Map(handoffs.map((handoff) => [handoff.sourceKey, handoff]));
+    return summaries.map((record) => {
+      const handoff = paid.includes(record) ? byKey.get(overtimePaySourceKey(record.id)) : null;
+      return {
+        ...record,
+        payrollInput: handoff ? { id: handoff.payrollInputId, status: handoff.status } : null,
+      };
     });
   }
 
@@ -584,7 +619,7 @@ export function overtimePayInput(
     employeeId: record.employeeId,
     sourceModule: 'OVERTIME',
     inputKind: 'OVERTIME_HOURS',
-    sourceKey: `overtime-service-record:${record.id}`,
+    sourceKey: overtimePaySourceKey(record.id),
     sourceType: 'OvertimeServiceRecord',
     sourceId: record.id,
     effectiveDate: record.workDate,
@@ -600,6 +635,11 @@ export function overtimePayInput(
       attendancePeriodVersionId,
     },
   };
+}
+
+/** The record is certified once, so its id keys its one overtime-pay Payroll Input. */
+function overtimePaySourceKey(recordId: string): string {
+  return `overtime-service-record:${recordId}`;
 }
 
 async function lockRecord(
@@ -722,6 +762,7 @@ function toSummary(
     certifiedByMembershipId: record.certifiedByMembershipId,
     certifiedAt: record.certifiedAt?.toISOString() ?? null,
     createdAt: record.createdAt.toISOString(),
+    payrollInput: null,
   };
 }
 

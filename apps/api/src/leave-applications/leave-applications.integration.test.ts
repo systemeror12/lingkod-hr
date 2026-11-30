@@ -2714,6 +2714,15 @@ it.skipIf(!enabled)(
       expect(payrollEffect.effectKey).toBe(
         `leave-posting:${lwopVersion.id}:${lwopLine.id}:payroll`,
       );
+      // Leave reads the input's live status from Payroll, not from its own record (#630).
+      expect(payrollEffect.payrollHandoff).toEqual({
+        payrollInputId: payrollEffect.ownerRecordId,
+        sourceKey: payrollEffect.effectKey,
+        status: 'PENDING',
+        blockedPayrollPeriods: [],
+        payrollAdjustment: null,
+      });
+      expect(lwopPosting.effects[0]!.payrollHandoff).toBeNull();
       const payrollInput = await admin.payrollInput.findUniqueOrThrow({
         where: { id: payrollEffect.ownerRecordId },
       });
@@ -2923,6 +2932,18 @@ it.skipIf(!enabled)(
       await expect(
         admin.payrollInput.findUniqueOrThrow({ where: { id: lwopInputId } }),
       ).resolves.toMatchObject({ status: 'CANCELLED', sourceCorrectionKey: lwopCorrectionKey });
+      // No payroll used it, so Payroll reports the withdrawal done; the posting reads it too.
+      const lwopCancelled = (await applications.findById(recorderContext, lwopId))!;
+      expect(lwopCancelled.cancellations.at(-1)!.effects.at(-1)!.payrollHandoff).toMatchObject({
+        payrollInputId: lwopInputId,
+        status: 'CANCELLED',
+        blockedPayrollPeriods: [],
+        payrollAdjustment: null,
+      });
+      expect(lwopCancelled.versions.at(-1)!.posting!.effects.at(-1)!.payrollHandoff).toMatchObject({
+        payrollInputId: lwopInputId,
+        status: 'CANCELLED',
+      });
       // A Payroll effect must name what Payroll recorded under its key.
       await expect(
         admin.leaveCancellationEffect.create({
@@ -3020,12 +3041,34 @@ it.skipIf(!enabled)(
       ).resolves.toEqual([
         { exceptionType: 'PAYROLL_INPUT_WITHDRAWN', severity: 'BLOCKING', employeeId: employee.id },
       ]);
+      // The input is cancelled, but the live payroll that used it stays blocked
+      // until it is recalculated, so the correction is not done yet.
+      const liveHandoff = async () => (await payrollEffects(live.id))[0]!.payrollHandoff;
+      await expect(liveHandoff()).resolves.toEqual({
+        payrollInputId: live.payrollInputId,
+        sourceKey: expect.any(String),
+        status: 'CANCELLED',
+        blockedPayrollPeriods: [{ id: livePeriod.id, code: livePeriod.code, status: 'FOR_REVIEW' }],
+        payrollAdjustment: null,
+      });
       await seedPayroll((transaction) =>
         transaction.payrollPeriod.update({
           where: { id: livePeriod.id },
           data: { status: 'DRAFT' },
         }),
       );
+      // Returned but not yet recalculated: its current version still uses the input.
+      await expect(liveHandoff()).resolves.toMatchObject({
+        blockedPayrollPeriods: [{ id: livePeriod.id, status: 'DRAFT' }],
+      });
+      // A recalculation moves the period to a version that no longer reads it.
+      await seedPayroll((transaction) =>
+        transaction.payrollPeriod.update({
+          where: { id: livePeriod.id },
+          data: { calculationVersion: 2 },
+        }),
+      );
+      await expect(liveHandoff()).resolves.toMatchObject({ blockedPayrollPeriods: [] });
 
       // Consumed by a finalized payroll, whole and partial: the inputs stay
       // CONSUMED and Payroll records both withdrawals in the Employee's one
@@ -3079,6 +3122,14 @@ it.skipIf(!enabled)(
         ownerRecordId: consumedWhole.payrollInputId,
         ownerStatus: 'DEFERRED',
         payrollAdjustmentId: adjustment.id,
+        // Deferred: the input stays consumed and the withdrawal waits in the open adjustment.
+        payrollHandoff: {
+          payrollInputId: consumedWhole.payrollInputId,
+          sourceKey: expect.any(String),
+          status: 'CONSUMED',
+          blockedPayrollPeriods: [],
+          payrollAdjustment: { id: adjustment.id, status: 'OPEN' },
+        },
       });
       const [partialDeferral, consumedReplacement] = await payrollEffects(consumedPartial.id);
       expect(partialDeferral).toMatchObject({
@@ -3089,6 +3140,7 @@ it.skipIf(!enabled)(
       expect(consumedReplacement).toMatchObject({
         effectKind: 'PAYROLL_REPLACEMENT',
         ownerStatus: 'ACCEPTED',
+        payrollHandoff: { status: 'PENDING', payrollAdjustment: null },
       });
       await expect(
         admin.payrollInput.findMany({
@@ -3128,6 +3180,23 @@ it.skipIf(!enabled)(
             { workDate: addDays(consumedMonday, 8), quantity: '1.0000' },
           ],
         },
+      });
+      // The deferred correction reads pending until a payroll posts the adjustment.
+      const carrier = await payrollPeriod(
+        'CARRIER',
+        'FINALIZED',
+        addDays(consumedMonday, 14),
+        addDays(consumedMonday, 27),
+      );
+      await seedPayroll((transaction) =>
+        transaction.payrollAdjustment.update({
+          where: { id: adjustment.id },
+          data: { status: 'POSTED', postedByPayrollPeriodId: carrier.id, postedAt: new Date() },
+        }),
+      );
+      expect((await payrollEffects(consumedWhole.id))[0]!.payrollHandoff).toMatchObject({
+        status: 'CONSUMED',
+        payrollAdjustment: { id: adjustment.id, status: 'POSTED' },
       });
 
       // Separate requested periods stay separate through Attendance (#456).

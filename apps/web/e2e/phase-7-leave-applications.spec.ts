@@ -614,11 +614,14 @@ test('submits, reviews, withdraws, and applies whole and partial cancellation fr
     applyDetail.getByRole('button', { name: 'Apply cancellation', exact: true }),
   ).toHaveCount(0);
 
-  async function approveApplication(periods: Array<{ dateFrom: string; dateTo: string }>) {
+  async function approveApplication(
+    periods: Array<{ dateFrom: string; dateTo: string }>,
+    kind = { leaveTypeId: leaveType.id, reason: 'Two days of special privilege leave.' },
+  ) {
     const partialApplication = await apiBody<{ application: { id: string } }>(
       await page.request.post(`${agencyBase}/leave-applications`, {
         headers,
-        data: { employeeId: employee.id, leaveTypeId: leaveType.id },
+        data: { employeeId: employee.id, leaveTypeId: kind.leaveTypeId },
       }),
     );
     const partialBase = `${agencyBase}/leave-applications/${partialApplication.application.id}`;
@@ -626,7 +629,7 @@ test('submits, reviews, withdraws, and applies whole and partial cancellation fr
       await page.request.patch(partialBase, {
         headers,
         data: {
-          reason: 'Two days of special privilege leave.',
+          reason: kind.reason,
           commutationChoice: 'NOT_REQUESTED',
           periods,
           documents: [
@@ -659,7 +662,7 @@ test('submits, reviews, withdraws, and applies whole and partial cancellation fr
       }),
     );
     const partialApproved = await apiBody<{
-      versions: Array<{ approvalAllocation: { lines: Array<{ id: string }> } }>;
+      versions: Array<{ id: string; approvalAllocation: { lines: Array<{ id: string }> } }>;
     }>(
       await decider.page.request.post(`${partialBase}/decision`, {
         headers,
@@ -899,5 +902,222 @@ test('submits, reviews, withdraws, and applies whole and partial cancellation fr
   await page.reload();
   await expect(lockedEffects).toContainText(
     'Locked Attendance adjustment · awaiting HR Administrator authorization',
+  );
+
+  // Leave without pay reaches Payroll as a Payroll Input, and the workspace reads the status
+  // Payroll reports for it, then for its cancellation (#630).
+  const withoutPay = await apiBody<{ id: string }>(
+    await page.request.post(`${agencyBase}/leave-types`, {
+      headers,
+      data: { catalogueCode: 'LEAVE_WITHOUT_PAY' },
+    }),
+  );
+  const withoutPayVersion = await apiBody<{ id: string }>(
+    await page.request.post(`${agencyBase}/leave-types/${withoutPay.id}/policy-versions`, {
+      headers,
+      data: {
+        effectiveDate: '2026-02-01',
+        approvalRouteCode: reviewRouteCode,
+        applicability: { profiles: ['ORDINARY_CIVILIAN_NGA'] },
+        documentRequirements: {},
+        reason: 'Adopting leave without pay for Leave Application coverage.',
+      },
+    }),
+  );
+  await apiBody(
+    await page.request.post(
+      `${agencyBase}/leave-types/${withoutPay.id}/policy-versions/${withoutPayVersion.id}/authorities`,
+      {
+        headers,
+        data: {
+          authorityClass: 'NATIONAL_RULE',
+          documentId: nationalRuleDocumentId,
+          citation: 'CSC MC No. 41, s. 1998, section 50',
+        },
+      },
+    ),
+  );
+  await apiBody(
+    await page.request.post(
+      `${agencyBase}/leave-types/${withoutPay.id}/policy-versions/${withoutPayVersion.id}/activate`,
+      { headers, data: { reason: 'National rule verified for the Agency.' } },
+    ),
+  );
+  const {
+    application: unpaidApplication,
+    base: unpaidBase,
+    approved: unpaidApproved,
+  } = await approveApplication([{ dateFrom: '2026-07-06', dateTo: '2026-07-07' }], {
+    leaveTypeId: withoutPay.id,
+    reason: 'Two days of leave without pay.',
+  });
+  const unpaidVersion = unpaidApproved.versions.at(-1)!;
+  const unpaidKey = `leave-posting:${unpaidVersion.id}:${unpaidVersion.approvalAllocation.lines[0]!.id}:payroll`;
+
+  // Payroll already holds a different input under the posting's key, so it refuses for good.
+  const conflicting = await withAdmin((admin) =>
+    admin.$transaction(async (transaction) => {
+      // A fixture row standing in for an earlier, different submission under the same key.
+      await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+      return transaction.payrollInput.create({
+        data: {
+          agencyId: session.agencyId,
+          employeeId: employee.id,
+          sourceModule: 'LEAVE',
+          inputKind: 'LEAVE_WITHOUT_PAY',
+          sourceKey: unpaidKey,
+          sourceType: 'LeavePosting',
+          sourceId: unpaidApplication.id,
+          effectiveDate: new Date('2026-07-06'),
+          quantity: '1',
+          status: 'PENDING',
+          payloadSnapshot: { unitCode: 'WORKING_DAY' },
+          payloadHash: 'e2e-conflicting-leave-without-pay',
+        },
+        select: { id: true },
+      });
+    }),
+  );
+  await certifier.page.goto(`/leave-applications?record=${unpaidApplication.id}`);
+  await certifierDetail.getByRole('button', { name: 'Post leave' }).click();
+  await expect(certifierDetail).toContainText(
+    'Payroll refused, blocking: Payroll rejected leave without pay from 2026-07-06 to 2026-07-07',
+  );
+  await expect(certifierDetail).toContainText('The Leave Application remains approved.');
+  await expect(
+    certifierDetail
+      .getByRole('region', { name: /^Alex Rivera · / })
+      .getByText('APPROVED', { exact: true }),
+  ).toBeVisible();
+  await withAdmin((admin) =>
+    admin.$transaction(async (transaction) => {
+      await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+      await transaction.payrollInput.delete({ where: { id: conflicting.id } });
+    }),
+  );
+
+  // Once Payroll accepts it, the posting names the input and reads it as pending, never done.
+  await certifierDetail.getByRole('button', { name: 'Post leave' }).click();
+  await expect(certifierDetail).toContainText('The Leave Application was posted.');
+  const unpaidDetail = await apiBody<{
+    versions: Array<{
+      posting: {
+        effects: Array<{
+          effectKind: string;
+          ownerRecordId: string;
+          payrollHandoff: { status: string } | null;
+        }>;
+      } | null;
+    }>;
+  }>(await page.request.get(unpaidBase, { headers }));
+  const unpaidInput = unpaidDetail.versions
+    .at(-1)!
+    .posting!.effects.find(({ effectKind }) => effectKind === 'PAYROLL_INPUT')!;
+  expect(unpaidInput.payrollHandoff?.status).toBe('PENDING');
+  const unpaidEffects = certifierDetail.getByRole('region', { name: 'Posting effects' });
+  await expect(unpaidEffects).toContainText('Leave without pay sent to Payroll');
+  await expect(unpaidEffects).toContainText('Pending');
+  await expect(unpaidEffects).toContainText(`Payroll Input ${unpaidInput.ownerRecordId}`);
+  await expect(unpaidEffects).toContainText('Payroll accepted it; no payroll has used it yet.');
+
+  // A live payroll uses the input when the cancellation withdraws it, so the correction stays
+  // pending until that payroll is recalculated.
+  const livePeriodCode = `E2E-LWOP-LIVE-${Date.now()}`;
+  const livePeriod = await withAdmin((admin) =>
+    admin.$transaction(async (transaction) => {
+      // A fixture period standing in for a calculation Payroll's own journey runs.
+      await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+      return transaction.payrollPeriod.create({
+        data: {
+          agencyId: session.agencyId,
+          code: livePeriodCode,
+          runType: 'SPECIAL',
+          periodFrom: new Date('2026-07-01'),
+          periodTo: new Date('2026-07-15'),
+          cutoffAt: new Date(),
+          paymentDate: new Date('2026-07-15'),
+          status: 'FOR_REVIEW',
+          calculationVersion: 1,
+        },
+        select: { id: true },
+      });
+    }),
+  );
+  await apiBody(
+    await page.request.post(`${unpaidBase}/cancellation-requests`, {
+      headers,
+      data: {
+        scopeType: 'WHOLE',
+        reason: 'Returned to duty before the unpaid leave.',
+        evidenceDocumentId: nationalRuleDocumentId,
+      },
+    }),
+  );
+  await apiBody(
+    await decider.page.request.post(`${unpaidBase}/cancellation-decisions`, {
+      headers,
+      data: { decision: 'APPROVE' },
+    }),
+  );
+  await page.goto(`/leave-applications?record=${unpaidApplication.id}`);
+  const unpaidCancellation = applyDetail.getByRole('article', { name: /Cancellation requested/ });
+  await applyDetail.getByRole('button', { name: 'Apply cancellation', exact: true }).click();
+  await expect(applyDetail).toContainText(
+    'The Leave effects were applied. Payroll has not finished correcting its input.',
+  );
+  await expect(applyDetail).not.toContainText('The cancellation was applied.');
+  const unpaidCorrections = unpaidCancellation.getByRole('list', {
+    name: 'Applied cancellation effects',
+  });
+  const correction = unpaidCorrections.getByRole('listitem').filter({
+    hasText: 'Payroll correction',
+  });
+  await expect(correction).toContainText('Pending');
+  await expect(correction).toContainText(`Payroll Input ${unpaidInput.ownerRecordId}`);
+  // Every live payroll uses it, the seeded review period included, and each is named.
+  await expect(correction).toContainText(
+    new RegExp(
+      `Payroll cancelled the input, but Payroll Periods? [^.]*${livePeriodCode}[^.]* blocked until recalculated\\.`,
+    ),
+  );
+  await expect(correction).not.toContainText('Withdrawn');
+  await expect(unpaidCancellation).toContainText('Payroll has not finished correcting its input.');
+
+  // Recalculating moves a payroll to a version without the input; once none is blocked, the
+  // correction is done. The live period moves to version 2, and the seeded review period's block
+  // is removed so later journeys find that fixture as seeded.
+  await withAdmin((admin) =>
+    admin.$transaction(async (transaction) => {
+      await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+      await transaction.payrollPeriod.update({
+        where: { id: livePeriod.id },
+        data: { calculationVersion: 2 },
+      });
+      await transaction.payrollException.deleteMany({
+        where: {
+          agencyId: session.agencyId,
+          exceptionType: 'PAYROLL_INPUT_WITHDRAWN',
+          payrollPeriodId: { not: livePeriod.id },
+          details: { path: ['payrollInputId'], equals: unpaidInput.ownerRecordId },
+        },
+      });
+    }),
+  );
+  await page.reload();
+  await expect(correction).toContainText('Withdrawn');
+  await expect(correction).toContainText('Payroll cancelled the input, and no payroll uses it.');
+  await expect(unpaidCancellation).toContainText(
+    'The cancellation was applied and the application is cancelled.',
+  );
+  await expect(applyDetail.getByRole('region', { name: 'Posting effects' })).toContainText(
+    'Cancelled',
+  );
+  // Leave no live payroll behind for later journeys.
+  await withAdmin((admin) =>
+    admin.$transaction(async (transaction) => {
+      await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+      await transaction.payrollException.deleteMany({ where: { payrollPeriodId: livePeriod.id } });
+      await transaction.payrollPeriod.delete({ where: { id: livePeriod.id } });
+    }),
   );
 });

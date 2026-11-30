@@ -759,8 +759,10 @@ POSTED
   refused, because no source says which dates are unpaid. A rejected or
   retryable Payroll answer rolls back the whole posting and leaves the
   application `APPROVED` with Payroll's reason. Cancelling a line with a
-  Payroll Input waits for Payroll's correction handoff (#228) and fails closed
-  until then.
+  Payroll Input asks Payroll's correction service to withdraw it (#228):
+  Payroll withdraws an unused input or defers a consumed one to a Payroll
+  Adjustment. The Leave workspace shows that correction as pending until
+  Payroll reports it done (#630).
 - An Attendance Deficit Charge is system-created after an Attendance Period
   Lock or Locked Attendance Adjustment, one per `TARDINESS` or `UNDERTIME`
   Attendance Payroll Fact and unique by that fact (MC41 section 34, ADR 0012).
