@@ -156,7 +156,6 @@ model Agency {
   monetizationPostings          MonetizationPosting[]
   monetizationAdjustments       MonetizationAdjustment[]
   monetizationAdjustmentLines   MonetizationAdjustmentLine[]
-  payrollMonetizationInputs     PayrollMonetizationEarningInput[]
   payrollMonetizationOutcomes   PayrollMonetizationAdjustmentOutcome[]
   terminalLeaveInputAssessments TerminalLeaveInputAssessment[]
   terminalLeaveInputSnapshots   TerminalLeaveInputSnapshot[]
@@ -467,7 +466,6 @@ model AgencyMembership {
   certifiedMonetizationCredits            MonetizationCreditCertification[]    @relation("MonetizationCertificationCertifier")
   reviewedMonetizationFunding             MonetizationFundingDetermination[]   @relation("MonetizationFundingReviewer")
   postedMonetizationPostings              MonetizationPosting[]                @relation("MonetizationPostingPoster")
-  createdPayrollMonetizationInputs        PayrollMonetizationEarningInput[]    @relation("PayrollMonetizationEarningInputCreator")
   recordedPayrollMonetizationOutcomes     PayrollMonetizationAdjustmentOutcome[] @relation("PayrollMonetizationAdjustmentOutcomeRecorder")
   assessedTerminalLeaveInputs            TerminalLeaveInputAssessment[]       @relation("TerminalLeaveInputAssessmentAssessor")
 
@@ -2076,7 +2074,7 @@ model Employee {
   dtrDocuments           DtrDocument[]           @relation("DtrDocumentEmployee")
   attendancePayrollFacts AttendancePayrollFact[]  @relation("AttendancePayrollFactEmployee")
   monetizationRequests   LeaveMonetizationRequest[] @relation("LeaveMonetizationRequestEmployee")
-  monetizationEarningInputs PayrollMonetizationEarningInput[] @relation("PayrollMonetizationEarningInputEmployee")
+  payrollInputs          PayrollInput[]          @relation("PayrollInputEmployee")
   terminalLeaveInputAssessments  TerminalLeaveInputAssessment[]  @relation("TerminalLeaveInputAssessmentEmployee")
   mandatoryLeaveAssessments      MandatoryLeaveAssessment[]      @relation("MandatoryLeaveAssessmentEmployee")
   overtimeAuthorityCoverage      OvertimeAuthorityEmployee[]     @relation("OvertimeAuthorityEmployeeEmployee")
@@ -3726,6 +3724,7 @@ model AttendanceDay {
   ctoMinutes                 Int       @default(0) @map("cto_minutes")
   outsideScheduleMinutes     Int       @default(0) @map("outside_schedule_minutes")
   statutoryNightWindowMinutes Int      @default(0) @map("statutory_night_window_minutes")
+  nightDutyMinutes           Int       @default(0) @map("night_duty_minutes")
   calculationVersion         Int       @default(1) @map("calculation_version")
   ruleSnapshot               Json      @map("rule_snapshot")
   isCurrent                  Boolean   @default(true) @map("is_current")
@@ -4690,47 +4689,11 @@ model MonetizationAdjustmentLine {
   @@map("monetization_adjustment_lines")
 }
 
-/// Phase-local Payroll-owned input store. Superseded by the Payroll module's
-/// payroll_inputs table; the production Payroll port remains fail-closed until
-/// that module owns monetization inputs.
-model PayrollMonetizationEarningInput {
-  id                    String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  agencyId              String   @map("agency_id") @db.Uuid
-  employeeId            String   @map("employee_id") @db.Uuid
-  sourceType            String   @map("source_type") @db.Citext
-  sourceId              String   @map("source_id") @db.Uuid
-  sourceVersionKey      String   @map("source_version_key") @db.Citext
-  status                String
-  quantity              Decimal  @map("quantity") @db.Decimal(12, 4)
-  amount                Decimal  @map("amount") @db.Decimal(19, 4)
-  effectiveDate         DateTime @map("effective_date") @db.Date
-  valuationDate         DateTime @map("valuation_date") @db.Date
-  calculatorKind        String   @map("calculator_kind") @db.Citext
-  factor                Decimal  @db.Decimal(12, 7)
-  salarySourceSnapshot  Json     @map("salary_source_snapshot")
-  roundingSnapshot      Json     @map("rounding_snapshot")
-  calculationSnapshot   Json     @map("calculation_snapshot")
-  payloadSnapshot       Json     @map("payload_snapshot")
-  supersedesInputId     String?  @map("supersedes_input_id") @db.Uuid
-  createdByMembershipId String   @map("created_by_membership_id") @db.Uuid
-  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-
-  agency       Agency                          @relation(fields: [agencyId], references: [id], onDelete: Restrict)
-  employee     Employee                        @relation("PayrollMonetizationEarningInputEmployee", fields: [agencyId, employeeId], references: [agencyId, id], onDelete: Restrict)
-  createdBy    AgencyMembership                @relation("PayrollMonetizationEarningInputCreator", fields: [agencyId, createdByMembershipId], references: [agencyId, id], onDelete: Restrict)
-  supersedes   PayrollMonetizationEarningInput? @relation("PayrollMonetizationEarningInputSuccession", fields: [agencyId, supersedesInputId], references: [agencyId, id], onDelete: Restrict)
-  supersededBy PayrollMonetizationEarningInput? @relation("PayrollMonetizationEarningInputSuccession")
-  outcomes     PayrollMonetizationAdjustmentOutcome[]
-
-  @@unique([agencyId, sourceType, sourceId, sourceVersionKey])
-  @@unique([agencyId, supersedesInputId])
-  @@unique([agencyId, id])
-  @@index([agencyId, employeeId, status])
-  @@map("payroll_monetization_earning_inputs")
-}
-
-/// Phase-local Payroll-owned accepted linkage for corrections against consumed
-/// inputs. Immutable once recorded.
+/// Payroll's recorded outcome of a Monetization Adjustment against a
+/// Monetization Earning Input. Immutable. `earningInputId` and `linkedInputId`
+/// name `payroll_inputs` rows by foreign key (0161). It keeps its earlier rows
+/// and has no writer: Monetization Adjustment records its answer as the inbox's
+/// cancellation, keyed by the adjustment (#357).
 model PayrollMonetizationAdjustmentOutcome {
   id                        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   agencyId                  String   @map("agency_id") @db.Uuid
@@ -4742,9 +4705,8 @@ model PayrollMonetizationAdjustmentOutcome {
   recordedByMembershipId    String   @map("recorded_by_membership_id") @db.Uuid
   recordedAt                DateTime @map("recorded_at") @db.Timestamptz(6)
 
-  agency      Agency                         @relation(fields: [agencyId], references: [id], onDelete: Restrict)
-  earningInput PayrollMonetizationEarningInput @relation(fields: [agencyId, earningInputId], references: [agencyId, id], onDelete: Restrict)
-  recordedBy  AgencyMembership               @relation("PayrollMonetizationAdjustmentOutcomeRecorder", fields: [agencyId, recordedByMembershipId], references: [agencyId, id], onDelete: Restrict)
+  agency     Agency           @relation(fields: [agencyId], references: [id], onDelete: Restrict)
+  recordedBy AgencyMembership @relation("PayrollMonetizationAdjustmentOutcomeRecorder", fields: [agencyId, recordedByMembershipId], references: [agencyId, id], onDelete: Restrict)
 
   @@unique([agencyId, id])
   @@map("payroll_monetization_adjustment_outcomes")
@@ -5158,6 +5120,8 @@ model LeaveCancellationEffect {
   effectKey           String @map("effect_key") @db.Citext
   ownerRecordId       String @map("owner_record_id") @db.Uuid
   ownerStatus         String @map("owner_status") @db.Citext
+  /// The Payroll Adjustment that holds a `DEFERRED` Payroll correction (#228).
+  payrollAdjustmentId String? @map("payroll_adjustment_id") @db.Uuid
 
   agency            Agency            @relation(fields: [agencyId], references: [id], onDelete: Restrict)
   leaveCancellation LeaveCancellation @relation(fields: [agencyId, leaveCancellationId], references: [agencyId, id], onDelete: Restrict)
@@ -5480,4 +5444,921 @@ model CtoCancellation {
   @@unique([agencyId, id])
   @@index([agencyId, ctoRequestId])
   @@map("cto_cancellations")
+}
+
+/// A platform-wide National Payroll Rule Version (ADR 0013). Read-only for
+/// `hris_app`; the `hris_operator` load command inserts it, and a trigger
+/// rejects every update and delete.
+model NationalPayrollRuleVersion {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ruleKind                String    @map("rule_kind")
+  code                    String    @unique @db.Citext
+  name                    String
+  issuingAuthority        String    @map("issuing_authority")
+  issuanceReference       String    @map("issuance_reference")
+  sourceUrl               String    @map("source_url")
+  verifiedOn              DateTime  @map("verified_on") @db.Date
+  verifiedBy              String    @map("verified_by")
+  effectiveFrom           DateTime  @map("effective_from") @db.Date
+  effectiveTo             DateTime? @map("effective_to") @db.Date
+  supersedesRuleVersionId String?   @unique(map: "national_payroll_rule_versions_supersedes_key") @map("supersedes_rule_version_id") @db.Uuid
+  parameters              Json      @default("{}")
+  loadedAt                DateTime  @default(now()) @map("loaded_at") @db.Timestamptz(6)
+
+  supersedes       NationalPayrollRuleVersion? @relation("NationalPayrollRuleVersionSupersession", fields: [supersedesRuleVersionId], references: [id], onDelete: Restrict, map: "national_payroll_rule_versions_supersedes_fkey")
+  supersededBy     NationalPayrollRuleVersion? @relation("NationalPayrollRuleVersionSupersession")
+  salaryGradeRates SalaryGradeRate[]
+
+  @@index([ruleKind, effectiveFrom], map: "national_payroll_rule_versions_kind_effective_idx")
+  @@map("national_payroll_rule_versions")
+}
+
+/// One Salary Grade and step's monthly rate in a `SALARY_SCHEDULE` version.
+model SalaryGradeRate {
+  id            String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ruleVersionId String  @map("rule_version_id") @db.Uuid
+  salaryGrade   Int     @map("salary_grade")
+  salaryStep    Int     @map("salary_step")
+  monthlyRate   Decimal @map("monthly_rate") @db.Decimal(19, 4)
+
+  ruleVersion NationalPayrollRuleVersion @relation(fields: [ruleVersionId], references: [id], onDelete: Restrict, map: "salary_grade_rates_rule_version_fkey")
+
+  @@unique([ruleVersionId, salaryGrade, salaryStep], map: "salary_grade_rates_version_grade_step_key")
+  @@map("salary_grade_rates")
+}
+
+/// The platform-wide pay component catalogue (ADR 0013), read-only for `hris_app`.
+model PayComponent {
+  id                     String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code                   String  @unique @db.Citext
+  name                   String
+  category               String
+  isConditional          Boolean @map("is_conditional")
+  isGaaRevalidated       Boolean @map("is_gaa_revalidated")
+  acceptsAuthorizedInput Boolean @map("accepts_authorized_input")
+  reportingCategory      String? @map("reporting_category")
+
+  @@map("pay_components")
+}
+
+/// A Payroll Input (payroll-schema.md §4): one idempotent effect that Leave or
+/// Overtime posts through the Payroll inbox. Only status and its consuming
+/// period change after acceptance.
+model PayrollInput {
+  id                         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                   String   @map("agency_id") @db.Uuid
+  employeeId                 String   @map("employee_id") @db.Uuid
+  sourceModule               String   @map("source_module")
+  inputKind                  String   @map("input_kind")
+  sourceKey                  String   @map("source_key") @db.Citext
+  sourceType                 String   @map("source_type")
+  sourceId                   String   @map("source_id") @db.Uuid
+  effectiveDate              DateTime @map("effective_date") @db.Date
+  quantity                   Decimal? @db.Decimal(12, 4)
+  amount                     Decimal? @db.Decimal(19, 4)
+  status                     String
+  payloadSnapshot            Json     @map("payload_snapshot")
+  payloadHash                String   @map("payload_hash")
+  acceptedAt                 DateTime @default(now()) @map("accepted_at") @db.Timestamptz(6)
+  consumedByPayrollPeriodId  String?  @map("consumed_by_payroll_period_id") @db.Uuid
+  replacesPayrollInputId     String?  @map("replaces_payroll_input_id") @db.Uuid
+  /// The source's correction key, written once as the input is cancelled (#357).
+  sourceCorrectionKey        String?  @map("source_correction_key") @db.Citext
+
+  employee     Employee       @relation("PayrollInputEmployee", fields: [agencyId, employeeId], references: [agencyId, id], onDelete: Restrict)
+  replaces     PayrollInput?  @relation("PayrollInputReplacement", fields: [agencyId, replacesPayrollInputId], references: [agencyId, id], onDelete: Restrict)
+  replacements PayrollInput[] @relation("PayrollInputReplacement")
+
+  @@unique([agencyId, id])
+  @@unique([agencyId, sourceModule, sourceKey])
+  @@unique([agencyId, sourceModule, sourceCorrectionKey], map: "payroll_inputs_source_correction_key")
+  @@index([agencyId, sourceModule, status, acceptedAt], map: "payroll_inputs_source_status_idx")
+  @@map("payroll_inputs")
+}
+
+/// An Employee's issuer-validated loan or deduction obligation (#352). A change
+/// supersedes the row with a successor; ending sets `effectiveTo`. Its foreign
+/// keys live in migration 0158.
+model DeductionObligation {
+  id                         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                   String    @map("agency_id") @db.Uuid
+  employeeId                 String    @map("employee_id") @db.Uuid
+  payeeCategory              String    @map("payee_category")
+  payeeName                  String    @map("payee_name") @db.Citext
+  issuerReference            String    @map("issuer_reference") @db.Citext
+  incurredOn                 DateTime  @map("incurred_on") @db.Date
+  outstandingBalance         Decimal   @map("outstanding_balance") @db.Decimal(19, 4)
+  scheduledAmount            Decimal   @map("scheduled_amount") @db.Decimal(19, 4)
+  authorityDocumentVersionId String    @map("authority_document_version_id") @db.Uuid
+  payeeRuleVersionId         String    @map("payee_rule_version_id") @db.Uuid
+  effectiveFrom              DateTime  @map("effective_from") @db.Date
+  effectiveTo                DateTime? @map("effective_to") @db.Date
+  status                     String
+  supersedesObligationId     String?   @unique(map: "deduction_obligations_supersedes_key") @map("supersedes_obligation_id") @db.Uuid
+  changeReason               String?   @map("change_reason")
+  endReason                  String?   @map("end_reason")
+  recordedByMembershipId     String    @map("recorded_by_membership_id") @db.Uuid
+  recordedAt                 DateTime  @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  endedByMembershipId        String?   @map("ended_by_membership_id") @db.Uuid
+  endedAt                    DateTime? @map("ended_at") @db.Timestamptz(6)
+  /// The negative Payroll Adjustment a COA recovery collects, and the
+  /// PAYROLL_ADJUSTMENT_NEGATIVE warning its balance comes from (#648).
+  /// Foreign keys, the one-per-adjustment index, and the guard live in
+  /// migration 0201.
+  payrollAdjustmentId        String?   @map("payroll_adjustment_id") @db.Uuid
+  payrollExceptionId         String?   @map("payroll_exception_id") @db.Uuid
+
+  @@unique([agencyId, id], map: "deduction_obligations_agency_id_id_key")
+  @@index([agencyId, employeeId, status, incurredOn], map: "deduction_obligations_employee_idx")
+  @@map("deduction_obligations")
+}
+
+/// What one Deduction Obligation was due in a result's period, what was
+/// deducted, and what the net-take-home floor stopped (#634). Immutable. Its
+/// foreign keys, guard, and RLS live in migration 0179.
+model LoanDeductionLine {
+  id                    String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId              String  @map("agency_id") @db.Uuid
+  payrollEmployeeId     String  @map("payroll_employee_id") @db.Uuid
+  deductionObligationId String  @map("deduction_obligation_id") @db.Uuid
+  priority              Int
+  amountDue             Decimal @map("amount_due") @db.Decimal(19, 4)
+  deductedAmount        Decimal @map("deducted_amount") @db.Decimal(19, 4)
+  notDeductedAmount     Decimal @map("not_deducted_amount") @db.Decimal(19, 4)
+  ruleVersionId         String  @map("rule_version_id") @db.Uuid
+
+  @@unique([agencyId, payrollEmployeeId, deductionObligationId], map: "loan_deduction_lines_obligation_key")
+  @@unique([agencyId, payrollEmployeeId, priority], map: "loan_deduction_lines_priority_key")
+  @@map("loan_deduction_lines")
+}
+
+// #346 Authorized Payroll Component Inputs. Foreign keys, the mutation guard,
+// and RLS live in migrations 0156 and 0157; the model keeps scalars only.
+
+/// An Agency Payroll Applicability (payroll-schema.md §3): the Agency's
+/// evidence-backed record that a conditional component applies to the whole
+/// Agency or to one named Employee. Migration 0159 holds its overlap
+/// exclusion, foreign keys, and the guard that lets only `effective_to` move
+/// earlier.
+model AgencyPayrollApplicability {
+  id                         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                   String    @map("agency_id") @db.Uuid
+  payComponentId             String    @map("pay_component_id") @db.Uuid
+  scope                      String
+  employeeId                 String?   @map("employee_id") @db.Uuid
+  authorityDocumentVersionId String    @map("authority_document_version_id") @db.Uuid
+  fundingReference           String    @map("funding_reference")
+  effectiveFrom              DateTime  @map("effective_from") @db.Date
+  effectiveTo                DateTime? @map("effective_to") @db.Date
+  recordedByMembershipId     String    @map("recorded_by_membership_id") @db.Uuid
+  recordedAt                 DateTime  @default(now()) @map("recorded_at") @db.Timestamptz(6)
+
+  @@unique([agencyId, id])
+  @@map("agency_payroll_applicabilities")
+}
+
+/// An Authorized Payroll Component Input (payroll-schema.md §3): an approved,
+/// effective-dated amount, rate, or quantity for a component that accepts one.
+/// It is not a Payroll Input. An approved input is never edited.
+model AuthorizedPayrollComponentInput {
+  id                         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                   String    @map("agency_id") @db.Uuid
+  payComponentId             String    @map("pay_component_id") @db.Uuid
+  scope                      String
+  employeeId                 String?   @map("employee_id") @db.Uuid
+  valueKind                  String    @map("value_kind")
+  value                      Decimal   @db.Decimal(19, 8)
+  paymentSchedule            String    @map("payment_schedule")
+  authorityDocumentVersionId String    @map("authority_document_version_id") @db.Uuid
+  sourceReference            String    @map("source_reference")
+  effectiveFrom              DateTime  @map("effective_from") @db.Date
+  effectiveTo                DateTime? @map("effective_to") @db.Date
+  status                     String
+  recordedByMembershipId     String    @map("recorded_by_membership_id") @db.Uuid
+  approvedByMembershipId     String?   @map("approved_by_membership_id") @db.Uuid
+  approvedAt                 DateTime? @map("approved_at") @db.Timestamptz(6)
+  consumedByPayrollPeriodId  String?   @map("consumed_by_payroll_period_id") @db.Uuid
+  rowVersion                 Int       @default(1) @map("row_version")
+
+  @@unique([agencyId, id])
+  @@index([agencyId, payComponentId, status, effectiveFrom], map: "authorized_payroll_component_inputs_component_effective_idx")
+  @@map("authorized_payroll_component_inputs")
+}
+
+// #333 Payroll Periods, their payroll-function actors, and rule snapshots
+// (payroll-schema.md §5, §6). Foreign keys to existing models stay in SQL.
+
+/// One payroll run of one Agency (payroll-schema.md §5). A trigger keeps its
+/// run and dates fixed, moves the cutoff only in DRAFT, and follows
+/// hris-controls.md §5.20 for status.
+model PayrollPeriod {
+  id                          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                    String    @map("agency_id") @db.Uuid
+  code                        String    @db.Citext
+  runType                     String    @map("run_type")
+  periodFrom                  DateTime  @map("period_from") @db.Date
+  periodTo                    DateTime  @map("period_to") @db.Date
+  cutoffAt                    DateTime  @map("cutoff_at") @db.Timestamptz(6)
+  paymentDate                 DateTime  @map("payment_date") @db.Date
+  status                      String
+  carriesAdjustments          Boolean   @default(false) @map("carries_adjustments")
+  calculationVersion          Int       @default(0) @map("calculation_version")
+  finalizedAt                 DateTime? @map("finalized_at") @db.Timestamptz(6)
+  finalizedByMembershipId     String?   @map("finalized_by_membership_id") @db.Uuid
+  voidRequestedByMembershipId String?   @map("void_requested_by_membership_id") @db.Uuid
+  voidRequestedAt             DateTime? @map("void_requested_at") @db.Timestamptz(6)
+  voidReason                  String?   @map("void_reason")
+  voidDocumentVersionId       String?   @map("void_document_version_id") @db.Uuid
+  voidedByMembershipId        String?   @map("voided_by_membership_id") @db.Uuid
+  voidedAt                    DateTime? @map("voided_at") @db.Timestamptz(6)
+  rowVersion                  Int       @default(1) @map("row_version")
+
+  components     PayrollPeriodComponent[]
+  actors         PayrollPeriodActor[]
+  ruleSnapshots  PayrollRuleSnapshot[]
+  employees      PayrollEmployee[]
+  exceptions     PayrollException[]
+  certifications PayrollCertification[]
+
+  @@unique([agencyId, code])
+  @@unique([agencyId, id])
+  @@map("payroll_periods")
+}
+
+/// A pay component a special Payroll Period pays.
+model PayrollPeriodComponent {
+  agencyId        String @map("agency_id") @db.Uuid
+  payrollPeriodId String @map("payroll_period_id") @db.Uuid
+  payComponentId  String @map("pay_component_id") @db.Uuid
+
+  payrollPeriod PayrollPeriod @relation(fields: [agencyId, payrollPeriodId], references: [agencyId, id], onDelete: Restrict, map: "payroll_period_components_period_fkey")
+
+  @@id([payrollPeriodId, payComponentId])
+  @@map("payroll_period_components")
+}
+
+/// The one payroll function a person acts in on a Payroll Period (#330).
+model PayrollPeriodActor {
+  agencyId        String   @map("agency_id") @db.Uuid
+  payrollPeriodId String   @map("payroll_period_id") @db.Uuid
+  membershipId    String   @map("membership_id") @db.Uuid
+  payrollFunction String   @map("payroll_function")
+  firstActedAt    DateTime @default(now()) @map("first_acted_at") @db.Timestamptz(6)
+
+  payrollPeriod PayrollPeriod @relation(fields: [agencyId, payrollPeriodId], references: [agencyId, id], onDelete: Restrict, map: "payroll_period_actors_period_fkey")
+
+  @@id([payrollPeriodId, membershipId])
+  @@map("payroll_period_actors")
+}
+
+/// An HR certification of one calculation version and its hash; revoked, never deleted (#334).
+model PayrollCertification {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                String    @map("agency_id") @db.Uuid
+  payrollPeriodId         String    @map("payroll_period_id") @db.Uuid
+  calculationVersion      Int       @map("calculation_version")
+  calculationHash         String    @map("calculation_hash")
+  certifiedByMembershipId String    @map("certified_by_membership_id") @db.Uuid
+  certifiedAt             DateTime  @default(now()) @map("certified_at") @db.Timestamptz(6)
+  revokedByMembershipId   String?   @map("revoked_by_membership_id") @db.Uuid
+  revokedAt               DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revocationReason        String?   @map("revocation_reason")
+  approvedByMembershipId  String?   @map("approved_by_membership_id") @db.Uuid
+  approvedAt              DateTime? @map("approved_at") @db.Timestamptz(6)
+
+  payrollPeriod PayrollPeriod @relation(fields: [agencyId, payrollPeriodId], references: [agencyId, id], onDelete: Restrict, map: "payroll_certifications_period_fkey")
+
+  @@unique([agencyId, id])
+  @@index([agencyId, payrollPeriodId], map: "payroll_certifications_period_idx")
+  @@map("payroll_certifications")
+}
+
+/// A Budget or Accounting review, confirmed or returned, of one Certified
+/// Payroll Review Export (#637). It is in force while its export is current;
+/// it is never changed or deleted. The foreign keys are in SQL.
+model PayrollExportCheckpointReview {
+  id                             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                       String   @map("agency_id") @db.Uuid
+  payrollPeriodId                String   @map("payroll_period_id") @db.Uuid
+  certifiedPayrollReviewExportId String   @map("certified_payroll_review_export_id") @db.Uuid
+  checkpoint                     String
+  outcome                        String
+  externalReference              String?  @map("external_reference")
+  evidenceDocumentVersionId      String?  @map("evidence_document_version_id") @db.Uuid
+  reason                         String?
+  reviewedByMembershipId         String   @map("reviewed_by_membership_id") @db.Uuid
+  reviewedAt                     DateTime @default(now()) @map("reviewed_at") @db.Timestamptz(6)
+
+  @@unique([certifiedPayrollReviewExportId, checkpoint], map: "payroll_export_checkpoint_reviews_export_checkpoint_key")
+  @@index([agencyId, payrollPeriodId], map: "payroll_export_checkpoint_reviews_period_idx")
+  @@map("payroll_export_checkpoint_reviews")
+}
+
+/// A platform-wide, immutable definition of one payroll Structured Export
+/// (#636). A change is a successor version.
+model PayrollExportContractVersion {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code       String
+  version    Int
+  definition Json
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([code, version], map: "payroll_export_contract_versions_code_version_key")
+  @@map("payroll_export_contract_versions")
+}
+
+/// The immutable, checksummed Certified Payroll Review Export of one Payroll
+/// Certification (#636). Only `supersededAt` is ever written after insert.
+/// The foreign keys are in SQL.
+model CertifiedPayrollReviewExport {
+  id                             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                       String    @map("agency_id") @db.Uuid
+  payrollPeriodId                String    @map("payroll_period_id") @db.Uuid
+  payrollCertificationId         String    @unique(map: "certified_payroll_review_exports_certification_key") @map("payroll_certification_id") @db.Uuid
+  payrollExportContractVersionId String    @map("payroll_export_contract_version_id") @db.Uuid
+  content                        String
+  checksum                       String
+  generatedByMembershipId        String    @map("generated_by_membership_id") @db.Uuid
+  generatedAt                    DateTime  @default(now()) @map("generated_at") @db.Timestamptz(6)
+  supersededAt                   DateTime? @map("superseded_at") @db.Timestamptz(6)
+
+  @@unique([agencyId, id])
+  @@index([agencyId, payrollPeriodId], map: "certified_payroll_review_exports_period_idx")
+  @@map("certified_payroll_review_exports")
+}
+
+/// The immutable, checksummed Payment Export of one FINALIZED payroll (#28,
+/// #337). Its CSV is rendered from these rows and its instructions, and
+/// `checksum` is of the rendering's bytes; the summary is stored. The partial
+/// unique index payment_exports_period_key on (payroll_period_id) WHERE
+/// supersedes_payment_export_id IS NULL lives in migration 0198; Prisma
+/// cannot express it.
+model PaymentExport {
+  id                             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                       String   @map("agency_id") @db.Uuid
+  payrollPeriodId                String   @map("payroll_period_id") @db.Uuid
+  calculationVersion             Int      @map("calculation_version")
+  paymentDate                    DateTime @map("payment_date") @db.Date
+  payrollExportContractVersionId String   @map("payroll_export_contract_version_id") @db.Uuid
+  currency                       String
+  generatedByMembershipId        String   @map("generated_by_membership_id") @db.Uuid
+  generatedAt                    DateTime @map("generated_at") @db.Timestamptz(6)
+  checksum                       String
+  summaryContent                 String   @map("summary_content")
+  summaryChecksum                String   @map("summary_checksum")
+  sourceResultCount              Int      @map("source_result_count")
+  sourceNetTotal                 Decimal  @map("source_net_total") @db.Decimal(19, 2)
+  instructionCount               Int      @map("instruction_count")
+  instructionTotal               Decimal  @map("instruction_total") @db.Decimal(19, 2)
+  excludedResultCount            Int      @map("excluded_result_count")
+  excludedResultTotal            Decimal  @map("excluded_result_total") @db.Decimal(19, 2)
+  /// The export a retry supersedes (#643); null for the period's original.
+  supersedesPaymentExportId      String?  @map("supersedes_payment_export_id") @db.Uuid
+
+  @@unique([agencyId, id], map: "payment_exports_agency_id_id_key")
+  @@map("payment_exports")
+}
+
+/// One positive-net-pay Payroll Employee Result's Payment Instruction in a
+/// Payment Export (#28). It keeps the destination's mask, not its number.
+model PaymentInstruction {
+  id                          String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                    String  @map("agency_id") @db.Uuid
+  paymentExportId             String  @map("payment_export_id") @db.Uuid
+  payrollEmployeeId           String  @map("payroll_employee_id") @db.Uuid
+  payrollBankAccountId        String  @map("payroll_bank_account_id") @db.Uuid
+  agencyEmployeeNumber        String  @map("agency_employee_number")
+  payeeLegalName              String  @map("payee_legal_name")
+  destinationType             String  @map("destination_type")
+  institutionIdentifierScheme String  @map("institution_identifier_scheme")
+  institutionIdentifier       String  @map("institution_identifier")
+  institutionName             String  @map("institution_name")
+  maskedAccountIdentifier     String  @map("masked_account_identifier")
+  accountHolderName           String  @map("account_holder_name")
+  amount                      Decimal @db.Decimal(19, 2)
+  paymentReference            String  @map("payment_reference")
+  /// The REJECTED or RETURNED attempt this instruction retries (#643).
+  priorPaymentInstructionId   String? @unique(map: "payment_instructions_prior_key") @map("prior_payment_instruction_id") @db.Uuid
+  retryReason                 String? @map("retry_reason")
+
+  @@unique([paymentExportId, payrollEmployeeId], map: "payment_instructions_export_result_key")
+  @@unique([agencyId, id], map: "payment_instructions_agency_id_id_key")
+  @@index([agencyId, payrollEmployeeId], map: "payment_instructions_payroll_employee_idx")
+  @@map("payment_instructions")
+}
+
+/// The Contribution Summary of one FINALIZED payroll (#354): a Structured
+/// Export for review, stored as canonical JSON with its checksum. It files
+/// and remits nothing. Immutable.
+model ContributionSummary {
+  id                             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                       String   @map("agency_id") @db.Uuid
+  payrollPeriodId                String   @unique(map: "contribution_summaries_period_key") @map("payroll_period_id") @db.Uuid
+  calculationVersion             Int      @map("calculation_version")
+  payrollExportContractVersionId String   @map("payroll_export_contract_version_id") @db.Uuid
+  generatedByMembershipId        String   @map("generated_by_membership_id") @db.Uuid
+  generatedAt                    DateTime @map("generated_at") @db.Timestamptz(6)
+  content                        String
+  checksum                       String
+
+  @@unique([agencyId, id], map: "contribution_summaries_agency_id_id_key")
+  @@map("contribution_summaries")
+}
+
+/// One contribution type's Remittance Schedule in a Contribution Summary
+/// (#354). Its totals equal its Contribution Lines. Immutable.
+model RemittanceSchedule {
+  id                    String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId              String  @map("agency_id") @db.Uuid
+  contributionSummaryId String  @map("contribution_summary_id") @db.Uuid
+  contributionType      String  @map("contribution_type")
+  lineCount             Int     @map("line_count")
+  employeeShareTotal    Decimal @map("employee_share_total") @db.Decimal(19, 4)
+  employerShareTotal    Decimal @map("employer_share_total") @db.Decimal(19, 4)
+  totalAmount           Decimal @map("total_amount") @db.Decimal(19, 4)
+  content               String
+  checksum              String
+
+  @@unique([contributionSummaryId, contributionType], map: "remittance_schedules_summary_type_key")
+  @@unique([agencyId, id], map: "remittance_schedules_agency_id_id_key")
+  @@map("remittance_schedules")
+}
+
+/// The Payroll Variance and Exception Report of one FINALIZED payroll
+/// (#645): a Structured Export for review, stored as canonical JSON with its
+/// checksum. Immutable; the foreign keys are in migration 0199.
+model PayrollVarianceReport {
+  id                             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                       String   @map("agency_id") @db.Uuid
+  payrollPeriodId                String   @unique(map: "payroll_variance_reports_period_key") @map("payroll_period_id") @db.Uuid
+  calculationVersion             Int      @map("calculation_version")
+  payrollExportContractVersionId String   @map("payroll_export_contract_version_id") @db.Uuid
+  generatedByMembershipId        String   @map("generated_by_membership_id") @db.Uuid
+  generatedAt                    DateTime @map("generated_at") @db.Timestamptz(6)
+  content                        String
+  checksum                       String
+
+  @@unique([agencyId, id], map: "payroll_variance_reports_agency_id_id_key")
+  @@map("payroll_variance_reports")
+}
+
+/// The Tax Summary, Loan Remittance Summary, and Deduction Register of one
+/// FINALIZED payroll (#646): Structured Exports for review, each canonical
+/// JSON with its checksum. None is a BIR form or a filing, and each total
+/// equals its source lines. Migration 0200 holds its guard and RLS. Immutable.
+model DeductionSummary {
+  id                             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                       String   @map("agency_id") @db.Uuid
+  payrollPeriodId                String   @unique(map: "deduction_summaries_period_key") @map("payroll_period_id") @db.Uuid
+  calculationVersion             Int      @map("calculation_version")
+  payrollExportContractVersionId String   @map("payroll_export_contract_version_id") @db.Uuid
+  generatedByMembershipId        String   @map("generated_by_membership_id") @db.Uuid
+  generatedAt                    DateTime @map("generated_at") @db.Timestamptz(6)
+  taxSummaryContent              String   @map("tax_summary_content")
+  taxSummaryChecksum             String   @map("tax_summary_checksum")
+  taxLineCount                   Int      @map("tax_line_count")
+  taxableCompensationTotal       Decimal  @map("taxable_compensation_total") @db.Decimal(19, 4)
+  nonTaxableCompensationTotal    Decimal  @map("non_taxable_compensation_total") @db.Decimal(19, 4)
+  withholdingTaxTotal            Decimal  @map("withholding_tax_total") @db.Decimal(19, 4)
+  loanRemittanceContent          String   @map("loan_remittance_content")
+  loanRemittanceChecksum         String   @map("loan_remittance_checksum")
+  loanLineCount                  Int      @map("loan_line_count")
+  loanAmountDueTotal             Decimal  @map("loan_amount_due_total") @db.Decimal(19, 4)
+  loanDeductedTotal              Decimal  @map("loan_deducted_total") @db.Decimal(19, 4)
+  loanNotDeductedTotal           Decimal  @map("loan_not_deducted_total") @db.Decimal(19, 4)
+  deductionRegisterContent       String   @map("deduction_register_content")
+  deductionRegisterChecksum      String   @map("deduction_register_checksum")
+  deductionLineCount             Int      @map("deduction_line_count")
+  deductionTotal                 Decimal  @map("deduction_total") @db.Decimal(19, 4)
+
+  @@unique([agencyId, id], map: "deduction_summaries_agency_id_id_key")
+  @@map("deduction_summaries")
+}
+
+/// The immutable, checksummed Finalized Payroll Accounting Support Export of
+/// one FINALIZED payroll, with its Employee Detail Companion (#29, #355).
+/// The foreign keys are in SQL.
+model FinalizedPayrollAccountingSupportExport {
+  id                             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                       String   @map("agency_id") @db.Uuid
+  payrollPeriodId                String   @unique(map: "finalized_payroll_accounting_support_exports_period_key") @map("payroll_period_id") @db.Uuid
+  calculationVersion             Int      @map("calculation_version")
+  calculationHash                String   @map("calculation_hash")
+  payrollExportContractVersionId String   @map("payroll_export_contract_version_id") @db.Uuid
+  content                        String
+  checksum                       String
+  employeeDetailContent          String   @map("employee_detail_content")
+  employeeDetailChecksum         String   @map("employee_detail_checksum")
+  generatedByMembershipId        String   @map("generated_by_membership_id") @db.Uuid
+  generatedAt                    DateTime @default(now()) @map("generated_at") @db.Timestamptz(6)
+
+  @@unique([agencyId, id], map: "finalized_payroll_accounting_support_exports_agency_id_id_key")
+  @@map("finalized_payroll_accounting_support_exports")
+}
+
+/// An append-only Payroll Export External Outcome recorded by hand against a
+/// Finalized Payroll Accounting Support Export (#29, #355). The foreign keys
+/// are in SQL.
+model PayrollExportExternalOutcome {
+  id                        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                  String   @map("agency_id") @db.Uuid
+  accountingSupportExportId String   @map("accounting_support_export_id") @db.Uuid
+  outcome                   String
+  externalReference         String?  @map("external_reference")
+  evidenceDocumentVersionId String?  @map("evidence_document_version_id") @db.Uuid
+  reason                    String?
+  recordedByMembershipId    String   @map("recorded_by_membership_id") @db.Uuid
+  recordedAt                DateTime @default(now()) @map("recorded_at") @db.Timestamptz(6)
+
+  @@index([agencyId, accountingSupportExportId, recordedAt], map: "payroll_export_external_outcomes_export_idx")
+  @@map("payroll_export_external_outcomes")
+}
+
+/// One append-only Disbursement Outcome of a Payment Instruction (#28, #642).
+/// An instruction's latest outcome is its highest `sequence`.
+model DisbursementOutcome {
+  id                        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                  String   @map("agency_id") @db.Uuid
+  paymentInstructionId      String   @map("payment_instruction_id") @db.Uuid
+  sequence                  Int
+  outcome                   String
+  externalReference         String?  @map("external_reference")
+  evidenceDocumentVersionId String?  @map("evidence_document_version_id") @db.Uuid
+  reason                    String?
+  recordedByMembershipId    String   @map("recorded_by_membership_id") @db.Uuid
+  recordedAt                DateTime @default(now()) @map("recorded_at") @db.Timestamptz(6)
+
+  @@unique([paymentInstructionId, sequence], map: "disbursement_outcomes_instruction_sequence_key")
+  @@unique([agencyId, id], map: "disbursement_outcomes_agency_id_id_key")
+  @@map("disbursement_outcomes")
+}
+
+/// The immutable rule snapshot of one calculation version (payroll-schema.md §6).
+model PayrollRuleSnapshot {
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId           String   @map("agency_id") @db.Uuid
+  payrollPeriodId    String   @map("payroll_period_id") @db.Uuid
+  calculationVersion Int      @map("calculation_version")
+  cutoffAt           DateTime @map("cutoff_at") @db.Timestamptz(6)
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  payrollPeriod PayrollPeriod             @relation(fields: [agencyId, payrollPeriodId], references: [agencyId, id], onDelete: Restrict, map: "payroll_rule_snapshots_period_fkey")
+  items         PayrollRuleSnapshotItem[]
+
+  @@unique([payrollPeriodId, calculationVersion], map: "payroll_rule_snapshots_period_version_key")
+  @@unique([agencyId, id])
+  @@map("payroll_rule_snapshots")
+}
+
+/// A reference from a rule snapshot to one source it froze.
+model PayrollRuleSnapshotItem {
+  id                                String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                          String  @map("agency_id") @db.Uuid
+  payrollRuleSnapshotId             String  @map("payroll_rule_snapshot_id") @db.Uuid
+  nationalPayrollRuleVersionId      String? @map("national_payroll_rule_version_id") @db.Uuid
+  /// #618: its foreign key to agency_payroll_applicabilities is in migration 0159.
+  agencyPayrollApplicabilityId      String? @map("agency_payroll_applicability_id") @db.Uuid
+  /// #346: its foreign key to authorized_payroll_component_inputs is in migration 0157.
+  authorizedPayrollComponentInputId String? @map("authorized_payroll_component_input_id") @db.Uuid
+  /// #356: an OPEN Payroll Adjustment the version carries; its foreign key is in migration 0190.
+  payrollAdjustmentId               String? @map("payroll_adjustment_id") @db.Uuid
+
+  snapshot PayrollRuleSnapshot @relation(fields: [agencyId, payrollRuleSnapshotId], references: [agencyId, id], onDelete: Restrict, map: "payroll_rule_snapshot_items_snapshot_fkey")
+
+  @@unique([payrollRuleSnapshotId, nationalPayrollRuleVersionId], map: "payroll_rule_snapshot_items_rule_version_key")
+  @@unique([payrollRuleSnapshotId, agencyPayrollApplicabilityId], map: "payroll_rule_snapshot_items_applicability_key")
+  @@unique([payrollRuleSnapshotId, authorizedPayrollComponentInputId], map: "payroll_rule_snapshot_items_authorized_input_key")
+  @@unique([payrollRuleSnapshotId, payrollAdjustmentId], map: "payroll_rule_snapshot_items_adjustment_key")
+  @@map("payroll_rule_snapshot_items")
+}
+
+// #621 Payroll calculation. Foreign keys to employees, pay components, and rule
+// versions, the insert and immutability guards, and RLS live in migration 0162.
+
+/// A Payroll Employee Result: one Employee's outcome in one calculation version.
+/// Append-only; once written, only `status` changes.
+model PayrollEmployee {
+  id                        String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                  String  @map("agency_id") @db.Uuid
+  payrollPeriodId           String  @map("payroll_period_id") @db.Uuid
+  calculationVersion        Int     @map("calculation_version")
+  employeeId                String  @map("employee_id") @db.Uuid
+  compensationBasisSnapshot Json    @map("compensation_basis_snapshot")
+  status                    String
+  grossAmount               Decimal @default(0) @map("gross_amount") @db.Decimal(19, 4)
+  totalDeductions           Decimal @default(0) @map("total_deductions") @db.Decimal(19, 4)
+  netAmount                 Decimal @default(0) @map("net_amount") @db.Decimal(19, 4)
+  calculationHash           String  @map("calculation_hash")
+
+  payrollPeriod PayrollPeriod @relation(fields: [agencyId, payrollPeriodId], references: [agencyId, id], onDelete: Restrict, map: "payroll_employees_period_fkey")
+  lines         PayrollLine[]
+  contributions ContributionLine[]
+  taxLine       TaxLine?
+
+  @@unique([payrollPeriodId, calculationVersion, employeeId], map: "payroll_employees_period_version_employee_key")
+  @@unique([agencyId, id])
+  @@map("payroll_employees")
+}
+
+/// A Payslip: the statement of one finalized Payroll Employee Result, one per
+/// result and never reissued (#336). It is not proof of payment. Migration
+/// 0185 holds its foreign keys, guard, and RLS.
+model Payslip {
+  id                     String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId               String    @map("agency_id") @db.Uuid
+  payrollEmployeeId      String    @unique(map: "payslips_payroll_employee_id_key") @map("payroll_employee_id") @db.Uuid
+  documentId             String?   @map("document_id") @db.Uuid
+  status                 String
+  releasedAt             DateTime? @map("released_at") @db.Timestamptz(6)
+  releasedByMembershipId String?   @map("released_by_membership_id") @db.Uuid
+  withheldAt             DateTime? @map("withheld_at") @db.Timestamptz(6)
+  withheldByMembershipId String?   @map("withheld_by_membership_id") @db.Uuid
+  withholdReason         String?   @map("withhold_reason")
+
+  @@map("payslips")
+}
+
+/// A Payroll Register: the Printable System View of one FINALIZED Payroll
+/// Period, one per period and immutable (#353). Its totals equal the
+/// finalized results and their lines. Migration 0187 holds its foreign keys,
+/// guard, and RLS.
+model PayrollRegister {
+  id                      String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                String   @map("agency_id") @db.Uuid
+  payrollPeriodId         String   @unique(map: "payroll_registers_period_key") @map("payroll_period_id") @db.Uuid
+  calculationVersion      Int      @map("calculation_version")
+  documentId              String   @map("document_id") @db.Uuid
+  resultCount             Int      @map("result_count")
+  grossAmount             Decimal  @map("gross_amount") @db.Decimal(19, 4)
+  totalDeductions         Decimal  @map("total_deductions") @db.Decimal(19, 4)
+  netAmount               Decimal  @map("net_amount") @db.Decimal(19, 4)
+  generatedByMembershipId String   @map("generated_by_membership_id") @db.Uuid
+  generatedAt             DateTime @default(now()) @map("generated_at") @db.Timestamptz(6)
+
+  @@unique([agencyId, id], map: "payroll_registers_agency_id_id_key")
+  @@map("payroll_registers")
+}
+
+/// A Legacy Register Comparison: one imported legacy payroll register compared
+/// with a FINALIZED Payroll Period's lines (#359). Immutable; the same file and
+/// period give one comparison. Migration 0195 holds its foreign keys, guard,
+/// and RLS.
+model LegacyRegisterComparison {
+  id                     String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId               String   @map("agency_id") @db.Uuid
+  payrollPeriodId        String   @map("payroll_period_id") @db.Uuid
+  calculationVersion     Int      @map("calculation_version")
+  contentHash            String   @map("content_hash")
+  rowCount               Int      @map("row_count")
+  comparedByMembershipId String   @map("compared_by_membership_id") @db.Uuid
+  comparedAt             DateTime @default(now()) @map("compared_at") @db.Timestamptz(6)
+
+  @@unique([payrollPeriodId, contentHash], map: "legacy_register_comparisons_period_content_key")
+  @@unique([agencyId, id], map: "legacy_register_comparisons_agency_id_id_key")
+  @@map("legacy_register_comparisons")
+}
+
+/// One Employee and pay component whose legacy and payroll amounts differ.
+/// A NULL amount means that side has none. Written only with its comparison.
+model LegacyRegisterDifference {
+  id                         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                   String   @map("agency_id") @db.Uuid
+  legacyRegisterComparisonId String   @map("legacy_register_comparison_id") @db.Uuid
+  employeeId                 String   @map("employee_id") @db.Uuid
+  payComponentId             String   @map("pay_component_id") @db.Uuid
+  legacyAmount               Decimal? @map("legacy_amount") @db.Decimal(19, 4)
+  payrollAmount              Decimal? @map("payroll_amount") @db.Decimal(19, 4)
+
+  @@unique([legacyRegisterComparisonId, employeeId, payComponentId], map: "legacy_register_differences_comparison_employee_component_key")
+  @@unique([agencyId, id], map: "legacy_register_differences_agency_id_id_key")
+  @@map("legacy_register_differences")
+}
+
+/// A Payroll Line: one calculated amount of a result, with its source. Immutable.
+model PayrollLine {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId          String   @map("agency_id") @db.Uuid
+  payrollEmployeeId String   @map("payroll_employee_id") @db.Uuid
+  payComponentId    String   @map("pay_component_id") @db.Uuid
+  ruleVersionId     String?  @map("rule_version_id") @db.Uuid
+  lineType          String   @map("line_type")
+  quantity          Decimal? @db.Decimal(12, 4)
+  rate              Decimal? @db.Decimal(19, 8)
+  amount            Decimal  @db.Decimal(19, 4)
+  sourceSnapshot    Json     @map("source_snapshot")
+  /// #356: its foreign key to payroll_adjustments is in migration 0190.
+  payrollAdjustmentId String? @map("payroll_adjustment_id") @db.Uuid
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  payrollEmployee PayrollEmployee @relation(fields: [agencyId, payrollEmployeeId], references: [agencyId, id], onDelete: Restrict, map: "payroll_lines_payroll_employee_fkey")
+
+  @@unique([agencyId, id])
+  @@index([agencyId, payrollEmployeeId], map: "payroll_lines_payroll_employee_idx")
+  @@map("payroll_lines")
+}
+
+/// One source a Payroll Line rests on: exactly one Payroll Input, Attendance
+/// Payroll Fact, or Authorized Payroll Component Input (migration 0164). The
+/// foreign keys are in SQL.
+model PayrollLineSource {
+  id                                String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                          String  @map("agency_id") @db.Uuid
+  payrollLineId                     String  @map("payroll_line_id") @db.Uuid
+  payrollInputId                    String? @map("payroll_input_id") @db.Uuid
+  attendancePayrollFactId           String? @map("attendance_payroll_fact_id") @db.Uuid
+  authorizedPayrollComponentInputId String? @map("authorized_payroll_component_input_id") @db.Uuid
+
+  @@unique([payrollLineId, payrollInputId], map: "payroll_line_sources_line_input_key")
+  @@unique([payrollLineId, attendancePayrollFactId], map: "payroll_line_sources_line_fact_key")
+  @@unique([payrollLineId, authorizedPayrollComponentInputId], map: "payroll_line_sources_line_authorized_input_key")
+  @@index([agencyId, payrollInputId], map: "payroll_line_sources_input_idx")
+  @@index([agencyId, attendancePayrollFactId], map: "payroll_line_sources_fact_idx")
+  @@map("payroll_line_sources")
+}
+
+/// Payroll's record that a finalized payroll consumed an Attendance Payroll
+/// Fact; a void sets `releasedAt` (migration 0164). The foreign keys are in SQL.
+model PayrollConsumedAttendanceFact {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                String    @map("agency_id") @db.Uuid
+  attendancePayrollFactId String    @map("attendance_payroll_fact_id") @db.Uuid
+  payrollPeriodId         String    @map("payroll_period_id") @db.Uuid
+  consumedAt              DateTime  @default(now()) @map("consumed_at") @db.Timestamptz(6)
+  releasedAt              DateTime? @map("released_at") @db.Timestamptz(6)
+
+  @@map("payroll_consumed_attendance_facts")
+}
+
+/// One statutory contribution of a result: the shares, the base, and the
+/// rule version (#348). Employees' Compensation has no employee share. Immutable.
+model ContributionLine {
+  id                String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId          String  @map("agency_id") @db.Uuid
+  payrollEmployeeId String  @map("payroll_employee_id") @db.Uuid
+  contributionType  String  @map("contribution_type")
+  employeeShare     Decimal @map("employee_share") @db.Decimal(19, 4)
+  employerShare     Decimal @map("employer_share") @db.Decimal(19, 4)
+  compensationBase  Decimal @map("compensation_base") @db.Decimal(19, 4)
+  ruleVersionId     String  @map("rule_version_id") @db.Uuid
+
+  payrollEmployee PayrollEmployee @relation(fields: [agencyId, payrollEmployeeId], references: [agencyId, id], onDelete: Restrict, map: "contribution_lines_payroll_employee_fkey")
+
+  @@unique([payrollEmployeeId, contributionType], map: "contribution_lines_employee_type_key")
+  @@map("contribution_lines")
+}
+
+/// The withholding tax of a result: the taxable and non-taxable compensation,
+/// the tax, the rule version, and the year-to-date figures it read (#350).
+/// Immutable.
+model TaxLine {
+  id                     String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId               String  @map("agency_id") @db.Uuid
+  payrollEmployeeId      String  @map("payroll_employee_id") @db.Uuid
+  taxableCompensation    Decimal @map("taxable_compensation") @db.Decimal(19, 4)
+  nonTaxableCompensation Decimal @map("non_taxable_compensation") @db.Decimal(19, 4)
+  withholdingTax         Decimal @map("withholding_tax") @db.Decimal(19, 4)
+  ruleVersionId          String  @map("rule_version_id") @db.Uuid
+  yearToDateSnapshot     Json    @map("year_to_date_snapshot")
+  /// The year-end adjustment's basis (#633); null in any other period.
+  yearEndAdjustment      Json?   @map("year_end_adjustment")
+
+  payrollEmployee PayrollEmployee @relation(fields: [agencyId, payrollEmployeeId], references: [agencyId, id], onDelete: Restrict, map: "tax_lines_payroll_employee_fkey")
+
+  @@unique([agencyId, payrollEmployeeId], map: "tax_lines_payroll_employee_key")
+  @@map("tax_lines")
+}
+
+/// An issuer's validated billing of one Employee's contribution for a regular
+/// Payroll Period (#349). Insert-only: a correction names the row it
+/// supersedes. Migration 0175 holds its foreign keys, guard, and RLS.
+model ContributionBilling {
+  id                              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                        String   @map("agency_id") @db.Uuid
+  payrollPeriodId                 String   @map("payroll_period_id") @db.Uuid
+  employeeId                      String   @map("employee_id") @db.Uuid
+  contributionType                String   @map("contribution_type")
+  employeeShare                   Decimal  @map("employee_share") @db.Decimal(19, 4)
+  employerShare                   Decimal  @map("employer_share") @db.Decimal(19, 4)
+  evidenceDocumentVersionId       String   @map("evidence_document_version_id") @db.Uuid
+  supersedesContributionBillingId String?  @unique(map: "contribution_billings_supersedes_key") @map("supersedes_contribution_billing_id") @db.Uuid
+  recordedByMembershipId          String   @map("recorded_by_membership_id") @db.Uuid
+  recordedAt                      DateTime @default(now()) @map("recorded_at") @db.Timestamptz(6)
+
+  @@unique([agencyId, id], map: "contribution_billings_agency_id_id_key")
+  @@index([agencyId, payrollPeriodId], map: "contribution_billings_period_idx")
+  @@map("contribution_billings")
+}
+
+/// A calculation warning or blocker of one calculation version. It names the
+/// Employee, not a result.
+model PayrollException {
+  id                     String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId               String  @map("agency_id") @db.Uuid
+  payrollPeriodId        String  @map("payroll_period_id") @db.Uuid
+  calculationVersion     Int     @map("calculation_version")
+  employeeId             String? @map("employee_id") @db.Uuid
+  exceptionType          String  @map("exception_type")
+  severity               String
+  status                 String
+  details                Json
+  reason                 String?
+  resolvedByMembershipId String? @map("resolved_by_membership_id") @db.Uuid
+
+  payrollPeriod PayrollPeriod @relation(fields: [agencyId, payrollPeriodId], references: [agencyId, id], onDelete: Restrict, map: "payroll_exceptions_period_fkey")
+
+  @@unique([agencyId, id])
+  @@index([agencyId, payrollPeriodId, calculationVersion], map: "payroll_exceptions_period_version_idx")
+  @@map("payroll_exceptions")
+}
+
+// #356 Payroll Holds and Payroll Adjustments (ADR 0016). Foreign keys, the
+// one-open and one-active indexes, guards, and RLS live in migration 0190;
+// the models keep scalars only.
+
+/// One Employee left out of a DRAFT Payroll Period over a blocking exception (§7).
+model PayrollHold {
+  id                   String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId             String    @map("agency_id") @db.Uuid
+  payrollPeriodId      String    @map("payroll_period_id") @db.Uuid
+  employeeId           String    @map("employee_id") @db.Uuid
+  payrollExceptionId   String    @map("payroll_exception_id") @db.Uuid
+  reason               String
+  placedByMembershipId String    @map("placed_by_membership_id") @db.Uuid
+  placedAt             DateTime  @default(now()) @map("placed_at") @db.Timestamptz(6)
+  liftedByMembershipId String?   @map("lifted_by_membership_id") @db.Uuid
+  liftedAt             DateTime? @map("lifted_at") @db.Timestamptz(6)
+
+  @@unique([agencyId, id])
+  @@map("payroll_holds")
+}
+
+/// Payroll's recalculation of one Employee's result for one FINALIZED period (§10).
+model PayrollAdjustment {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                String    @map("agency_id") @db.Uuid
+  originalPayrollPeriodId String    @map("original_payroll_period_id") @db.Uuid
+  employeeId              String    @map("employee_id") @db.Uuid
+  status                  String
+  openedAt                DateTime  @default(now()) @map("opened_at") @db.Timestamptz(6)
+  postedByPayrollPeriodId String?   @map("posted_by_payroll_period_id") @db.Uuid
+  postedAt                DateTime? @map("posted_at") @db.Timestamptz(6)
+  cancelledAt             DateTime? @map("cancelled_at") @db.Timestamptz(6)
+
+  causes PayrollAdjustmentCause[]
+
+  @@unique([agencyId, id])
+  @@unique([agencyId, id, employeeId], map: "payroll_adjustments_agency_id_id_employee_id_key")
+  @@index([agencyId, status], map: "payroll_adjustments_open_idx")
+  @@map("payroll_adjustments")
+}
+
+/// Why a Payroll Adjustment opened, or a later cause that joined it (§10).
+model PayrollAdjustmentCause {
+  id                   String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId             String   @map("agency_id") @db.Uuid
+  payrollAdjustmentId  String   @map("payroll_adjustment_id") @db.Uuid
+  origin               String
+  payrollInputId       String?  @map("payroll_input_id") @db.Uuid
+  sourceCorrectionKey  String?  @map("source_correction_key") @db.Citext
+  payrollHoldId        String?  @map("payroll_hold_id") @db.Uuid
+  reason               String?
+  openedByMembershipId String?  @map("opened_by_membership_id") @db.Uuid
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  adjustment PayrollAdjustment @relation(fields: [agencyId, payrollAdjustmentId], references: [agencyId, id], onDelete: Restrict, map: "payroll_adjustment_causes_adjustment_fkey")
+
+  @@unique([agencyId, sourceCorrectionKey], map: "payroll_adjustment_causes_correction_key")
+  @@index([agencyId, payrollAdjustmentId], map: "payroll_adjustment_causes_adjustment_idx")
+  @@map("payroll_adjustment_causes")
+}
+
+// #340 Attendance Deficit Charges. Foreign keys, the successor and immutable
+// guards, and RLS live in migration 0155; the model keeps scalars only.
+
+/// Leave's immutable conversion and charge of one TARDINESS or UNDERTIME
+/// Attendance Payroll Fact through MC41 Table II (ADR 0012).
+model AttendanceDeficitCharge {
+  id                      String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  agencyId                String   @map("agency_id") @db.Uuid
+  employeeId              String   @map("employee_id") @db.Uuid
+  attendancePayrollFactId String   @map("attendance_payroll_fact_id") @db.Uuid
+  workDate                DateTime @map("work_date") @db.Date
+  deficitType             String   @map("deficit_type")
+  deficitMinutes          Int      @map("deficit_minutes")
+  expectedMinutes         Int      @map("expected_minutes")
+  leaveAccountId          String   @map("leave_account_id") @db.Uuid
+  policyVersionId         String   @map("policy_version_id") @db.Uuid
+  convertedQuantity       Decimal  @map("converted_quantity") @db.Decimal(12, 4)
+  chargedQuantity         Decimal  @map("charged_quantity") @db.Decimal(12, 4)
+  unpaidQuantity          Decimal  @map("unpaid_quantity") @db.Decimal(12, 4)
+  leaveLedgerEntryId      String?  @map("leave_ledger_entry_id") @db.Uuid
+  payrollInputId          String?  @map("payroll_input_id") @db.Uuid
+  supersedesChargeId      String?  @map("supersedes_charge_id") @db.Uuid
+  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([agencyId, attendancePayrollFactId], map: "attendance_deficit_charges_fact_key")
+  @@unique([agencyId, supersedesChargeId], map: "attendance_deficit_charges_supersedes_key")
+  @@unique([agencyId, id], map: "attendance_deficit_charges_agency_id_id_key")
+  @@index([agencyId, employeeId, workDate], map: "attendance_deficit_charges_employee_date_idx")
+  @@map("attendance_deficit_charges")
 }

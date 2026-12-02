@@ -29,6 +29,11 @@ import {
 import { DocumentsService } from '../documents/documents.service';
 import { MandatoryLeaveAssessmentsService } from '../mandatory-leave-assessments/mandatory-leave-assessments.service';
 import {
+  PayrollInputsService,
+  type PayrollInputHandoff,
+} from '../payroll-inputs/payroll-inputs.service';
+import { leaveWithoutPayWorkDates } from './leave-without-pay-work-dates';
+import {
   findLeaveCatalogueEntry,
   parseLeaveRuleParameters,
   LEAVE_EVIDENCE_KINDS,
@@ -299,8 +304,12 @@ export interface LeaveCancellationEffectSummary {
   effectKey: string;
   ownerRecordId: string;
   ownerStatus: string;
+  /** The Payroll Adjustment that holds a `DEFERRED` Payroll correction. */
+  payrollAdjustmentId: string | null;
   /** Live Attendance status of a locked handoff; ownerStatus is the status accepted at handoff. */
   attendanceHandoff: PostedLeaveHandoffStatus | null;
+  /** Live Payroll status of a Payroll effect's input; ownerStatus is Payroll's answer at apply. */
+  payrollHandoff: PayrollInputHandoff | null;
 }
 
 export interface LeaveCancellationSummary {
@@ -360,7 +369,13 @@ export interface LeavePostingSummary {
   leaveApprovalAllocationId: string;
   postedAt: string;
   postedByMembershipId: string | null;
-  effects: { effectKind: string; effectKey: string; ownerRecordId: string }[];
+  effects: {
+    effectKind: string;
+    effectKey: string;
+    ownerRecordId: string;
+    /** Live Payroll status of a `PAYROLL_INPUT` effect's input; null for other effects. */
+    payrollHandoff: PayrollInputHandoff | null;
+  }[];
 }
 
 export interface LeaveApplicationDetail {
@@ -939,7 +954,17 @@ function allocationLineSummary(record: {
   };
 }
 
-function versionSummary(record: VersionRecord): LeaveApplicationVersionSummary {
+/** The effect kinds whose owner record is a Payroll Input, posted or corrected through Payroll. */
+const PAYROLL_EFFECT_KINDS = new Set([
+  'PAYROLL_INPUT',
+  'PAYROLL_CORRECTION',
+  'PAYROLL_REPLACEMENT',
+]);
+
+function versionSummary(
+  record: VersionRecord,
+  payrollHandoffs: ReadonlyMap<string, PayrollInputHandoff>,
+): LeaveApplicationVersionSummary {
   return {
     id: record.id,
     versionNo: record.versionNo,
@@ -990,7 +1015,16 @@ function versionSummary(record: VersionRecord): LeaveApplicationVersionSummary {
         }
       : null,
     posting: record.posting
-      ? { ...record.posting, postedAt: formatDateTime(record.posting.postedAt) }
+      ? {
+          ...record.posting,
+          postedAt: formatDateTime(record.posting.postedAt),
+          effects: record.posting.effects.map((effect) => ({
+            ...effect,
+            payrollHandoff: PAYROLL_EFFECT_KINDS.has(effect.effectKind)
+              ? (payrollHandoffs.get(effect.ownerRecordId) ?? null)
+              : null,
+          })),
+        }
       : null,
     approvalSteps: record.approvalRequest.steps.map(approvalStepSummary),
   };
@@ -1056,7 +1090,14 @@ const cancellationSelect = {
   },
   effects: {
     orderBy: { effectKey: 'asc' as const },
-    select: { id: true, effectKind: true, effectKey: true, ownerRecordId: true, ownerStatus: true },
+    select: {
+      id: true,
+      effectKind: true,
+      effectKey: true,
+      ownerRecordId: true,
+      ownerStatus: true,
+      payrollAdjustmentId: true,
+    },
   },
   scopes: {
     orderBy: [{ dateFrom: 'asc' as const }, { id: 'asc' as const }],
@@ -1074,6 +1115,7 @@ const cancellationSelect = {
 function cancellationSummary(
   record: Prisma.LeaveCancellationGetPayload<{ select: typeof cancellationSelect }>,
   handoffs: ReadonlyMap<string, PostedLeaveHandoffStatus>,
+  payrollHandoffs: ReadonlyMap<string, PayrollInputHandoff>,
 ): LeaveCancellationSummary {
   return {
     id: record.id,
@@ -1099,6 +1141,9 @@ function cancellationSummary(
         effect.effectKind === 'ATTENDANCE_LOCKED_CORRECTION'
           ? (handoffs.get(effect.ownerRecordId) ?? null)
           : null,
+      payrollHandoff: PAYROLL_EFFECT_KINDS.has(effect.effectKind)
+        ? (payrollHandoffs.get(effect.ownerRecordId) ?? null)
+        : null,
     })),
     scopes: record.scopes.map((scope) => ({
       id: scope.id,
@@ -1177,11 +1222,49 @@ function cancellationApplyFailure(error: unknown): LeaveApplicationServiceError 
 }
 
 /**
- * Stable key of one posted allocation line. Posting suffixes it with `:ledger`
- * and `:attendance`; cancellation finds the posted effects by the same keys.
+ * Stable key of one posted allocation line. Posting suffixes it with `:ledger`,
+ * `:attendance` and `:payroll`; cancellation finds the posted effects by the
+ * same keys.
  */
 function postingLineKey(versionId: string, lineId: string): string {
   return `leave-posting:${versionId}:${lineId}`;
+}
+
+/** Payroll's refusal of a correction keeps its retryable or blocking meaning. */
+function cancellationPayrollRefused(
+  range: string,
+  answer: { outcome: 'REJECTED' | 'RETRYABLE_FAILURE'; code: string; reason: string },
+): LeaveApplicationServiceError {
+  return answer.outcome === 'REJECTED'
+    ? new LeaveApplicationServiceError(
+        `Payroll refused to correct leave without pay from ${range}: ${answer.reason} (${answer.code}). The cancellation stays approved and the posting stays in force.`,
+        409,
+        'LEAVE_CANCELLATION_PAYROLL_REJECTED',
+        [answer.code],
+      )
+    : new LeaveApplicationServiceError(
+        `Payroll cannot correct leave without pay from ${range} yet: ${answer.reason} (${answer.code}). The cancellation stays approved and the posting stays in force; apply it again later.`,
+        503,
+        'LEAVE_CANCELLATION_PAYROLL_RETRYABLE',
+        [answer.code],
+      );
+}
+
+/** The provenance and Work Dates Leave sends Payroll for leave without pay. */
+function leaveWithoutPayPayload(
+  leaveApplicationVersionId: string,
+  approvalDecisionId: string,
+  line: { id: string; policyVersionId: string; unitCode: string },
+  placed: { workDates: readonly { workDate: string; quantity: string }[] },
+) {
+  return {
+    leaveApplicationVersionId,
+    allocationLineId: line.id,
+    approvalDecisionId,
+    policyVersionId: line.policyVersionId,
+    unitCode: line.unitCode,
+    workDates: placed.workDates.map((workDate) => ({ ...workDate })),
+  };
 }
 
 /** Attendance's refusal stays a deterministic, blocking cancellation failure. */
@@ -1282,6 +1365,7 @@ export class LeaveApplicationsService implements OnModuleInit {
     private readonly attendanceCorrections: AttendanceCorrectionsService,
     @Inject(MandatoryLeaveAssessmentsService)
     private readonly mandatoryLeave: MandatoryLeaveAssessmentsService,
+    @Inject(PayrollInputsService) private readonly payrollInputs: PayrollInputsService,
   ) {}
 
   onModuleInit(): void {
@@ -3154,15 +3238,6 @@ export class LeaveApplicationsService implements OnModuleInit {
               );
             }
           }
-          if (
-            allocation.lines.some(({ allocationKind }) => allocationKind === 'LEAVE_WITHOUT_PAY')
-          ) {
-            throw new LeaveApplicationServiceError(
-              'Leave without pay cannot be posted until the Payroll owner can accept Payroll Inputs in M4. The Leave Application remains approved.',
-              409,
-              'LEAVE_POSTING_PAYROLL_OWNER_UNAVAILABLE',
-            );
-          }
           const accountIds = [
             ...new Set([
               ...version.creditCertification.lines.map(({ leaveAccountId }) => leaveAccountId),
@@ -3316,6 +3391,25 @@ export class LeaveApplicationsService implements OnModuleInit {
                 ownerRecordId: attendance.id,
               },
             });
+            if (line.allocationKind === 'LEAVE_WITHOUT_PAY') {
+              const payrollInputId = await this.acceptLeaveWithoutPay(transaction, context, {
+                employeeId: application.employeeId,
+                version,
+                approvalDecisionId: allocation.approvalDecisionId,
+                postingId: posting.id,
+                sourceKey: `${sourceKey}:payroll`,
+                line,
+              });
+              await transaction.leavePostingEffect.create({
+                data: {
+                  agencyId: context.agencyId,
+                  leavePostingId: posting.id,
+                  effectKind: 'PAYROLL_INPUT',
+                  effectKey: `${sourceKey}:payroll`,
+                  ownerRecordId: payrollInputId,
+                },
+              });
+            }
           }
           await transaction.leaveCreditCommitment.updateMany({
             where: {
@@ -3402,6 +3496,217 @@ export class LeaveApplicationsService implements OnModuleInit {
       });
       throw error;
     }
+  }
+
+  /**
+   * Asks Payroll for the one Payroll Input a leave-without-pay line needs,
+   * inside the posting transaction, and returns its identifier. Leave sends the
+   * day quantity on each Work Date and its provenance, never an amount. Any
+   * answer but an accepted input throws, so the whole posting rolls back.
+   */
+  private async acceptLeaveWithoutPay(
+    transaction: Prisma.TransactionClient,
+    context: RequestContext,
+    handoff: {
+      employeeId: string;
+      version: VersionRecord;
+      approvalDecisionId: string;
+      postingId: string;
+      sourceKey: string;
+      line: {
+        id: string;
+        dateFrom: Date;
+        dateTo: Date;
+        unitCode: string;
+        quantity: Prisma.Decimal;
+        policyVersionId: string;
+      };
+    },
+  ): Promise<string> {
+    const { version, line } = handoff;
+    const placed = await this.placeLeaveWithoutPay(
+      transaction,
+      context.agencyId,
+      version,
+      line,
+      line,
+      line.quantity,
+    );
+    const range = `${formatDate(line.dateFrom)} to ${formatDate(line.dateTo)}`;
+    if ('reason' in placed) {
+      throw new LeaveApplicationServiceError(
+        `Leave without pay from ${range} cannot be placed on exact Work Dates for Payroll. ${placed.reason} The Leave Application remains approved.`,
+        409,
+        'LEAVE_POSTING_PAYROLL_WORK_DATES_UNPLACED',
+      );
+    }
+    const answer = await this.payrollInputs.acceptInTransaction(transaction, {
+      agencyId: context.agencyId,
+      employeeId: handoff.employeeId,
+      sourceModule: 'LEAVE',
+      inputKind: 'LEAVE_WITHOUT_PAY',
+      sourceKey: handoff.sourceKey,
+      sourceType: 'LeavePosting',
+      sourceId: handoff.postingId,
+      effectiveDate: placed.workDates[0]!.workDate,
+      quantity: formatQuantity(line.quantity),
+      payload: leaveWithoutPayPayload(version.id, handoff.approvalDecisionId, line, placed),
+    });
+    if ('payrollInputId' in answer) return answer.payrollInputId;
+    throw answer.outcome === 'REJECTED'
+      ? new LeaveApplicationServiceError(
+          `Payroll rejected leave without pay from ${range}: ${answer.reason} (${answer.code}). The Leave Application remains approved.`,
+          409,
+          'LEAVE_POSTING_PAYROLL_REJECTED',
+        )
+      : new LeaveApplicationServiceError(
+          `Payroll cannot accept leave without pay from ${range} yet: ${answer.reason} (${answer.code}). The Leave Application remains approved; post it again later.`,
+          503,
+          'LEAVE_POSTING_PAYROLL_RETRYABLE',
+        );
+  }
+
+  /**
+   * The Work Dates of `quantity` leave without pay over `range` within an
+   * approved line, placed by the line's frozen Leave Calculation Segment, or
+   * the reason they cannot be placed.
+   */
+  private async placeLeaveWithoutPay(
+    transaction: Prisma.TransactionClient,
+    agencyId: string,
+    version: VersionRecord,
+    line: { dateFrom: Date; dateTo: Date; unitCode: string; policyVersionId: string },
+    range: { dateFrom: Date; dateTo: Date },
+    quantity: Prisma.Decimal,
+  ): Promise<ReturnType<typeof leaveWithoutPayWorkDates>> {
+    const segment = version.calculationSegments.find(
+      (candidate) =>
+        candidate.policyVersionId === line.policyVersionId &&
+        candidate.dateFrom.getTime() === line.dateFrom.getTime() &&
+        candidate.dateTo.getTime() === line.dateTo.getTime(),
+    );
+    const assignment = segment?.scheduleAssignmentId
+      ? await transaction.scheduleAssignment.findFirst({
+          where: { agencyId, id: segment.scheduleAssignmentId },
+          select: {
+            workScheduleVersion: {
+              select: { dayRules: { select: { weekday: true, ruleType: true } } },
+            },
+          },
+        })
+      : null;
+    return leaveWithoutPayWorkDates({
+      dateFrom: formatDate(range.dateFrom),
+      dateTo: formatDate(range.dateTo),
+      unitCode: line.unitCode,
+      quantity: formatQuantity(quantity),
+      dayRules: assignment?.workScheduleVersion.dayRules ?? null,
+      holidayFacts: segment?.holidayFacts ?? null,
+    });
+  }
+
+  /**
+   * Asks Payroll to correct the Payroll Input a cancelled leave-without-pay
+   * line posted, inside the apply transaction, and records Payroll's answer
+   * as effects. Payroll, not Leave, decides by the input's state (#330 D11):
+   * it cancels a `PENDING` input, blocking each live payroll that uses it
+   * until recalculated, or leaves a `CONSUMED` input as it is and records the
+   * withdrawal in a Payroll Adjustment against its finalized payroll. A
+   * retained quantity is accepted again as a replacement input on its own
+   * Work Dates. The effect key is the correction key, so Payroll's record
+   * names the effect. Any refusal throws, so the apply rolls back and the
+   * posting stays in force.
+   */
+  private async correctLeaveWithoutPay(
+    transaction: Prisma.TransactionClient,
+    context: RequestContext,
+    correction: {
+      employeeId: string;
+      version: VersionRecord;
+      approvalDecisionId: string;
+      cancellationId: string;
+      effectKey: string;
+      payrollInputId: string;
+      line: {
+        id: string;
+        dateFrom: Date;
+        dateTo: Date;
+        unitCode: string;
+        policyVersionId: string;
+      };
+      retained: Prisma.Decimal;
+      retainedRange: { dateFrom: Date; dateTo: Date };
+    },
+  ): Promise<void> {
+    const { line, retained, effectKey } = correction;
+    const range = `${formatDate(line.dateFrom)} to ${formatDate(line.dateTo)}`;
+    const placed = retained.greaterThan(0)
+      ? await this.placeLeaveWithoutPay(
+          transaction,
+          context.agencyId,
+          correction.version,
+          line,
+          correction.retainedRange,
+          retained,
+        )
+      : null;
+    if (placed && 'reason' in placed) {
+      throw new LeaveApplicationServiceError(
+        `The leave without pay retained from ${range} cannot be placed on exact Work Dates for Payroll. ${placed.reason} The cancellation stays approved and the posting stays in force.`,
+        409,
+        'LEAVE_CANCELLATION_PAYROLL_WORK_DATES_UNPLACED',
+      );
+    }
+    const correctionKey = `${effectKey}:payroll`;
+    const withdrawal = await this.payrollInputs.withdrawInTransaction(transaction, {
+      agencyId: context.agencyId,
+      sourceModule: 'LEAVE',
+      payrollInputId: correction.payrollInputId,
+      correctionKey,
+    });
+    if ('code' in withdrawal) throw cancellationPayrollRefused(range, withdrawal);
+    const deferred = 'payrollAdjustmentId' in withdrawal;
+    await transaction.leaveCancellationEffect.create({
+      data: {
+        agencyId: context.agencyId,
+        leaveCancellationId: correction.cancellationId,
+        effectKind: 'PAYROLL_CORRECTION',
+        effectKey: correctionKey,
+        ownerRecordId: withdrawal.payrollInputId,
+        ownerStatus: deferred ? 'DEFERRED' : 'WITHDRAWN',
+        payrollAdjustmentId: deferred ? withdrawal.payrollAdjustmentId : null,
+      },
+    });
+    if (!placed) return;
+    const replacement = await this.payrollInputs.acceptInTransaction(transaction, {
+      agencyId: context.agencyId,
+      employeeId: correction.employeeId,
+      sourceModule: 'LEAVE',
+      inputKind: 'LEAVE_WITHOUT_PAY',
+      sourceKey: `${effectKey}:payroll-replacement`,
+      sourceType: 'LeaveCancellation',
+      sourceId: correction.cancellationId,
+      effectiveDate: placed.workDates[0]!.workDate,
+      quantity: formatQuantity(retained),
+      replacesPayrollInputId: correction.payrollInputId,
+      payload: leaveWithoutPayPayload(
+        correction.version.id,
+        correction.approvalDecisionId,
+        line,
+        placed,
+      ),
+    });
+    if ('code' in replacement) throw cancellationPayrollRefused(range, replacement);
+    await transaction.leaveCancellationEffect.create({
+      data: {
+        agencyId: context.agencyId,
+        leaveCancellationId: correction.cancellationId,
+        effectKind: 'PAYROLL_REPLACEMENT',
+        effectKey: `${effectKey}:payroll-replacement`,
+        ownerRecordId: replacement.payrollInputId,
+        ownerStatus: 'ACCEPTED',
+      },
+    });
   }
 
   async returnToApplicant(
@@ -3597,6 +3902,21 @@ export class LeaveApplicationsService implements OnModuleInit {
           .map(({ ownerRecordId }) => ownerRecordId),
       ),
     );
+    // Payroll answers for its own records; Leave keeps only what Payroll said at handoff.
+    const payrollHandoffs = new Map(
+      (
+        await this.payrollInputs.handoffsInTransaction(transaction, {
+          agencyId: context.agencyId,
+          sourceModule: 'LEAVE',
+          payrollInputIds: [
+            ...versions.flatMap(({ posting }) => posting?.effects ?? []),
+            ...cancellations.flatMap(({ effects }) => effects),
+          ]
+            .filter(({ effectKind }) => PAYROLL_EFFECT_KINDS.has(effectKind))
+            .map(({ ownerRecordId }) => ownerRecordId),
+        })
+      ).map((handoff) => [handoff.payrollInputId, handoff]),
+    );
     const application = applicationSummary(record);
     application.periods = draftPeriods.map(periodSummary);
     const currentVersion = versions.find(({ id }) => id === record.currentVersionId);
@@ -3618,9 +3938,9 @@ export class LeaveApplicationsService implements OnModuleInit {
       application,
       draftPeriods: draftPeriods.map(periodSummary),
       draftDocuments: draftDocuments.map(documentSummary),
-      versions: versions.map(versionSummary),
+      versions: versions.map((version) => versionSummary(version, payrollHandoffs)),
       cancellations: cancellations.map((cancellation) =>
-        cancellationSummary(cancellation, handoffs),
+        cancellationSummary(cancellation, handoffs, payrollHandoffs),
       ),
       history: events.map((event) => ({
         id: event.id,
@@ -4665,9 +4985,10 @@ export class LeaveApplicationsService implements OnModuleInit {
    * as a replacement with the original effective date and policy. Attendance
    * supersedes each cancelled line's posted-leave input and recalculates the
    * affected Work Dates, or, when a Work Date is locked, accepts a pending
-   * Attendance Correction for a different HR Administrator to authorize. Every
-   * effect key derives from the cancellation and line, so a retry cannot
-   * duplicate an effect.
+   * Attendance Correction for a different HR Administrator to authorize. A
+   * line posted as leave without pay also asks Payroll to correct its Payroll
+   * Input. Every effect key derives from the cancellation and line, so a retry
+   * cannot duplicate an effect.
    */
   private async reversePostedLeave(
     transaction: Prisma.TransactionClient,
@@ -4823,6 +5144,19 @@ export class LeaveApplicationsService implements OnModuleInit {
           ownerStatus: handoff.kind,
         },
       });
+      if (posting?.effects.some(({ effectKey }) => effectKey === `${postedKey}:payroll`)) {
+        await this.correctLeaveWithoutPay(transaction, context, {
+          employeeId,
+          version,
+          approvalDecisionId: allocation.approvalDecisionId,
+          cancellationId: cancellation.id,
+          effectKey,
+          payrollInputId: postedRecordId(`${postedKey}:payroll`),
+          line,
+          retained,
+          retainedRange,
+        });
+      }
     }
   }
 

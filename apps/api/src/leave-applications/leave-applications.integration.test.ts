@@ -50,6 +50,7 @@ import {
   mandatoryLeaveAssessmentAuditWriter,
   MandatoryLeaveAssessmentsService,
 } from '../mandatory-leave-assessments/mandatory-leave-assessments.service';
+import { PayrollInputsService } from '../payroll-inputs/payroll-inputs.service';
 
 const enabled = process.env.DATABASE_E2E === 'true';
 
@@ -408,6 +409,7 @@ it.skipIf(!enabled)(
       attendancePeriods,
     );
     attendanceCorrections.onModuleInit();
+    const payrollInputs = new PayrollInputsService();
     const applications = new LeaveApplicationsService(
       leaveApplicationAuditWriter,
       documents,
@@ -419,6 +421,7 @@ it.skipIf(!enabled)(
       postedLeaveInputs,
       attendanceCorrections,
       new MandatoryLeaveAssessmentsService(mandatoryLeaveAssessmentAuditWriter),
+      payrollInputs,
     );
     applications.onModuleInit();
     const applicationApi = new LeaveApplicationsController(applications);
@@ -1351,11 +1354,68 @@ it.skipIf(!enabled)(
           { code: 'leave.applications.post', scopePolicy: 'AGENCY' as const },
         ],
       };
+      // Payroll already holds this line's source key with another payload, so
+      // it rejects the leave-without-pay input and the whole posting rolls back.
+      const unpaidLine = unpaidDecided.versions.at(-1)!.approvalAllocation!.lines[0]!;
+      const unpaidPayrollKey = `leave-posting:${unpaidVersion.id}:${unpaidLine.id}:payroll`;
+      await expect(
+        withDatabaseContext({ agencyId: agency.id }, (transaction) =>
+          payrollInputs.acceptInTransaction(transaction, {
+            agencyId: agency.id,
+            employeeId: employee.id,
+            sourceModule: 'LEAVE',
+            inputKind: 'LEAVE_WITHOUT_PAY',
+            sourceKey: unpaidPayrollKey,
+            sourceType: 'LeavePosting',
+            sourceId: randomUUID(),
+            effectiveDate: unpaidMonday,
+            quantity: '5',
+            payload: { heldBy: 'an earlier source' },
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'ACCEPTED' });
       await expect(
         applications.post(postingContext, unpaidApplicationId, `post-unpaid-${suffix}`),
-      ).rejects.toMatchObject({ code: 'LEAVE_POSTING_PAYROLL_OWNER_UNAVAILABLE' });
+      ).rejects.toMatchObject({
+        code: 'LEAVE_POSTING_PAYROLL_REJECTED',
+        message: expect.stringContaining('PAYROLL_INPUT_SOURCE_KEY_CONFLICT'),
+      });
       expect(
         (await applications.findById(agencyContext, unpaidApplicationId))!.application.status,
+      ).toBe('APPROVED');
+      expect({
+        postings: await admin.leavePosting.count({
+          where: { leaveApplicationVersionId: unpaidVersion.id },
+        }),
+        attendanceInputs: await admin.attendancePostedLeaveInput.count({
+          where: {
+            agencyId: agency.id,
+            sourceKey: { startsWith: `leave-posting:${unpaidVersion.id}` },
+          },
+        }),
+        payrollInputs: await admin.payrollInput.count({
+          where: { agencyId: agency.id, sourceKey: unpaidPayrollKey },
+        }),
+        failures: await admin.auditEvent.count({
+          where: {
+            agencyId: agency.id,
+            entityId: unpaidApplicationId,
+            action: 'LEAVE_APPLICATION_POST_FAILED',
+            metadata: { path: ['failureCode'], equals: 'LEAVE_POSTING_PAYROLL_REJECTED' },
+          },
+        }),
+      }).toEqual({ postings: 0, attendanceInputs: 0, payrollInputs: 1, failures: 1 });
+
+      // Two of the five days are without pay, and no rule says which two, so
+      // Leave cannot give Payroll the day on each Work Date.
+      await expect(
+        applications.post(postingContext, excessApplicationId, `post-excess-${suffix}`),
+      ).rejects.toMatchObject({
+        code: 'LEAVE_POSTING_PAYROLL_WORK_DATES_UNPLACED',
+        message: expect.stringContaining('2.0000 of the 5 Work Dates'),
+      });
+      expect(
+        (await applications.findById(agencyContext, excessApplicationId))!.application.status,
       ).toBe('APPROVED');
 
       expect(unpaidDecided.versions.at(-1)!.approvalAllocation!.lines).toMatchObject([
@@ -1423,7 +1483,6 @@ it.skipIf(!enabled)(
         { code: 'leave.applications.cancel', scopePolicy: 'AGENCY' },
         { code: 'leave.applications.reject_cancel', scopePolicy: 'AGENCY' },
       ]);
-      const unpaidLine = unpaidDecided.versions.at(-1)!.approvalAllocation!.lines[0]!;
       const excessLines = excessDecided.versions.at(-1)!.approvalAllocation!.lines;
       const ledgerBefore = await admin.leaveLedgerEntry.count({ where: { agencyId: agency.id } });
       const commitmentsBefore = await admin.leaveCreditCommitment.findMany({
@@ -1827,6 +1886,7 @@ it.skipIf(!enabled)(
         postedLeaveInputs,
         attendanceCorrections,
         new MandatoryLeaveAssessmentsService(mandatoryLeaveAssessmentAuditWriter),
+        payrollInputs,
       );
       await expect(
         failingApplications.applyCancellation(
@@ -1875,6 +1935,7 @@ it.skipIf(!enabled)(
         postedLeaveInputs,
         attendanceCorrections,
         new MandatoryLeaveAssessmentsService(mandatoryLeaveAssessmentAuditWriter),
+        payrollInputs,
       );
       await expect(
         blockingApplications.applyCancellation(
@@ -1923,6 +1984,7 @@ it.skipIf(!enabled)(
         postedLeaveInputs,
         attendanceCorrections,
         new MandatoryLeaveAssessmentsService(mandatoryLeaveAssessmentAuditWriter),
+        payrollInputs,
       );
       await expect(
         expiringApplications.applyCancellation(
@@ -2559,6 +2621,583 @@ it.skipIf(!enabled)(
           where: { id: attendanceEffect.ownerRecordId },
         }),
       ).toMatchObject({ allocationKind: 'NON_CREDIT', employeeId: employee.id });
+
+      // Leave without pay posts one Payroll Input per line, carrying the day on
+      // each Work Date and its provenance, recorded as a posting effect (#227).
+      const lwopMonday = nextMonday(70);
+      const lwopTuesday = addDays(lwopMonday, 1);
+      const lwopDraft = await applications.create(agencyContext, {
+        employeeId: employee.id,
+        leaveTypeId: withoutPay.id,
+      });
+      const lwopId = lwopDraft.application.id;
+      await applications.update(agencyContext, lwopId, {
+        reason: 'Unpaid leave handed to Payroll.',
+        periods: [{ dateFrom: lwopMonday, dateTo: lwopTuesday }],
+        documents: [
+          { documentId: formEvidence.documentId, purposeCode: 'SIGNED_LEAVE_APPLICATION_FORM' },
+        ],
+      });
+      await applications.submit(employeeContext, lwopId, submitInput);
+      await applications.route(recorderContext, lwopId);
+      await applications.certify(recorderContext, lwopId, {});
+      await applications.recommend(supervisorContext, lwopId, {
+        outcome: 'RECOMMEND_APPROVAL',
+      });
+      const lwopVersion = (
+        await applications.decide(approverContext, lwopId, { decision: 'APPROVE' })
+      ).versions.at(-1)!;
+      const lwopLine = lwopVersion.approvalAllocation!.lines[0]!;
+      const lwopWrites = async () => ({
+        postings: await admin.leavePosting.count({
+          where: { leaveApplicationVersionId: lwopVersion.id },
+        }),
+        attendanceInputs: await admin.attendancePostedLeaveInput.count({
+          where: {
+            agencyId: agency.id,
+            sourceKey: { startsWith: `leave-posting:${lwopVersion.id}` },
+          },
+        }),
+        payrollInputs: await admin.payrollInput.count({
+          where: {
+            agencyId: agency.id,
+            sourceKey: { startsWith: `leave-posting:${lwopVersion.id}` },
+          },
+        }),
+      });
+
+      // A retryable Payroll answer rolls the whole posting back as well.
+      const unavailablePayroll = new LeaveApplicationsService(
+        leaveApplicationAuditWriter,
+        documents,
+        approvals,
+        completionRegistry,
+        schedules,
+        arrangements,
+        calendars,
+        postedLeaveInputs,
+        attendanceCorrections,
+        new MandatoryLeaveAssessmentsService(mandatoryLeaveAssessmentAuditWriter),
+        {
+          acceptInTransaction: async () => ({
+            outcome: 'RETRYABLE_FAILURE',
+            code: 'PAYROLL_INPUT_TEST_UNAVAILABLE',
+            reason: 'Payroll is not accepting inputs right now.',
+          }),
+        } as unknown as PayrollInputsService,
+      );
+      await expect(
+        unavailablePayroll.post(postingContext, lwopId, `post-lwop-${suffix}`),
+      ).rejects.toMatchObject({
+        code: 'LEAVE_POSTING_PAYROLL_RETRYABLE',
+        statusCode: 503,
+        message: expect.stringContaining('Payroll is not accepting inputs right now.'),
+      });
+      expect((await applications.findById(agencyContext, lwopId))!.application.status).toBe(
+        'APPROVED',
+      );
+      await expect(lwopWrites()).resolves.toEqual({
+        postings: 0,
+        attendanceInputs: 0,
+        payrollInputs: 0,
+      });
+
+      // The same key then posts, and a retry returns the same Payroll Input.
+      const lwopPosted = await applications.post(postingContext, lwopId, `post-lwop-${suffix}`);
+      expect(lwopPosted.application.status).toBe('POSTED');
+      const lwopPosting = lwopPosted.versions.at(-1)!.posting!;
+      expect(lwopPosting.effects.map(({ effectKind }) => effectKind)).toEqual([
+        'ATTENDANCE_INPUT',
+        'PAYROLL_INPUT',
+      ]);
+      const payrollEffect = lwopPosting.effects[1]!;
+      expect(payrollEffect.effectKey).toBe(
+        `leave-posting:${lwopVersion.id}:${lwopLine.id}:payroll`,
+      );
+      // Leave reads the input's live status from Payroll, not from its own record (#630).
+      expect(payrollEffect.payrollHandoff).toEqual({
+        payrollInputId: payrollEffect.ownerRecordId,
+        sourceKey: payrollEffect.effectKey,
+        status: 'PENDING',
+        blockedPayrollPeriods: [],
+        payrollAdjustment: null,
+      });
+      expect(lwopPosting.effects[0]!.payrollHandoff).toBeNull();
+      const payrollInput = await admin.payrollInput.findUniqueOrThrow({
+        where: { id: payrollEffect.ownerRecordId },
+      });
+      expect(payrollInput).toMatchObject({
+        agencyId: agency.id,
+        employeeId: employee.id,
+        sourceModule: 'LEAVE',
+        inputKind: 'LEAVE_WITHOUT_PAY',
+        sourceKey: payrollEffect.effectKey,
+        sourceType: 'LeavePosting',
+        sourceId: lwopPosting.id,
+        amount: null,
+        status: 'PENDING',
+        payloadSnapshot: {
+          leaveApplicationVersionId: lwopVersion.id,
+          allocationLineId: lwopLine.id,
+          approvalDecisionId: lwopVersion.approvalAllocation!.approvalDecisionId,
+          policyVersionId: withoutPayVersion.id,
+          unitCode: 'WORKING_DAY',
+          workDates: [
+            { workDate: lwopMonday, quantity: '1.0000' },
+            { workDate: lwopTuesday, quantity: '1.0000' },
+          ],
+        },
+      });
+      expect(payrollInput.quantity!.toFixed(4)).toBe('2.0000');
+      expect(payrollInput.effectiveDate.toISOString().slice(0, 10)).toBe(lwopMonday);
+      const lwopReplay = await applications.post(postingContext, lwopId, `post-lwop-${suffix}`);
+      expect(lwopReplay.versions.at(-1)!.posting).toEqual(lwopPosting);
+      await expect(lwopWrites()).resolves.toEqual({
+        postings: 1,
+        attendanceInputs: 1,
+        payrollInputs: 1,
+      });
+      expect(
+        await admin.auditEvent.count({
+          where: { agencyId: agency.id, entityId: lwopId, action: 'LEAVE_APPLICATION_POSTED' },
+        }),
+      ).toBe(1);
+
+      // Cancelling posted leave without pay asks Payroll to correct each input
+      // inside the apply command, and Payroll answers by the input's state (#228).
+      const seedPayroll = <T>(run: (transaction: Prisma.TransactionClient) => Promise<T>) =>
+        admin.$transaction(async (transaction) => {
+          // Fixture rows standing in for what Payroll's own commands would write.
+          await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+          return run(transaction);
+        });
+      const payrollPeriod = (code: string, status: string, from: string, to: string) =>
+        seedPayroll((transaction) =>
+          transaction.payrollPeriod.create({
+            data: {
+              agencyId: agency.id,
+              code: `LEAVE-${code}-${suffix}`,
+              runType: 'SPECIAL',
+              periodFrom: new Date(`${from}T00:00:00.000Z`),
+              periodTo: new Date(`${to}T00:00:00.000Z`),
+              cutoffAt: new Date(),
+              paymentDate: new Date(`${to}T00:00:00.000Z`),
+              status,
+              calculationVersion: 1,
+              finalizedAt: status === 'FINALIZED' ? new Date() : null,
+            },
+          }),
+        );
+      const consume = (payrollInputId: string, payrollPeriodId: string) =>
+        seedPayroll((transaction) =>
+          transaction.payrollInput.update({
+            where: { id: payrollInputId },
+            data: { status: 'CONSUMED', consumedByPayrollPeriodId: payrollPeriodId },
+          }),
+        );
+      const postLeaveWithoutPay = async (dateFrom: string, dateTo: string, label: string) => {
+        const draft = await applications.create(agencyContext, {
+          employeeId: employee.id,
+          leaveTypeId: withoutPay.id,
+        });
+        const id = draft.application.id;
+        await applications.update(agencyContext, id, {
+          reason: 'Unpaid leave handed to Payroll.',
+          periods: [{ dateFrom, dateTo }],
+          documents: [
+            { documentId: formEvidence.documentId, purposeCode: 'SIGNED_LEAVE_APPLICATION_FORM' },
+          ],
+        });
+        await applications.submit(employeeContext, id, submitInput);
+        await applications.route(recorderContext, id);
+        await applications.certify(recorderContext, id, {});
+        await applications.recommend(supervisorContext, id, { outcome: 'RECOMMEND_APPROVAL' });
+        await applications.decide(approverContext, id, { decision: 'APPROVE' });
+        const version = (
+          await applications.post(postingContext, id, `post-${label}-${suffix}`)
+        ).versions.at(-1)!;
+        const line = version.approvalAllocation!.lines[0]!;
+        const payrollInputId = version.posting!.effects.find(
+          ({ effectKind }) => effectKind === 'PAYROLL_INPUT',
+        )!.ownerRecordId;
+        return { id, line, payrollInputId };
+      };
+      /** Requests and approves a cancellation, whole or of the line's last date. */
+      const approveCancellation = async (
+        id: string,
+        partial?: { allocationLineId: string; dateFrom: string; dateTo: string; quantity: string },
+      ) => {
+        const requested = await applications.requestCancellation(
+          requestCancelEmployee,
+          id,
+          partial
+            ? { scopeType: 'PARTIAL', reason: 'Returned to duty early.', scopes: [partial] }
+            : { scopeType: 'WHOLE', reason: 'Returned to duty early.' },
+        );
+        await applications.decideCancellation(cancelApprover, id, { decision: 'APPROVE' });
+        return requested.cancellations.at(-1)!.id;
+      };
+      const payrollEffects = async (id: string) =>
+        (await applications.findById(recorderContext, id))!.cancellations
+          .at(-1)!
+          .effects.filter(({ effectKind }) => effectKind.startsWith('PAYROLL_'));
+      const lwopInputId = payrollEffect.ownerRecordId;
+      const lwopCancellationId = await approveCancellation(lwopId);
+      const lwopCorrectionKey = `leave-cancellation:${lwopCancellationId}:${lwopLine.id}:payroll`;
+
+      // A refusal from Payroll rolls the whole apply back: the cancellation stays
+      // approved, the posting stays in force, and the failure says whether a
+      // retry can succeed.
+      for (const [outcome, failureKind, code] of [
+        ['RETRYABLE_FAILURE', 'RETRYABLE', 'LEAVE_CANCELLATION_PAYROLL_RETRYABLE'],
+        ['REJECTED', 'BLOCKING', 'LEAVE_CANCELLATION_PAYROLL_REJECTED'],
+      ] as const) {
+        const refusingPayroll = new LeaveApplicationsService(
+          leaveApplicationAuditWriter,
+          documents,
+          approvals,
+          completionRegistry,
+          schedules,
+          arrangements,
+          calendars,
+          postedLeaveInputs,
+          attendanceCorrections,
+          new MandatoryLeaveAssessmentsService(mandatoryLeaveAssessmentAuditWriter),
+          {
+            withdrawInTransaction: async () => ({
+              outcome,
+              code: 'PAYROLL_TEST_REFUSAL',
+              reason: 'Payroll payrollRefused the test correction.',
+            }),
+          } as unknown as PayrollInputsService,
+        );
+        await expect(
+          refusingPayroll.applyCancellation(
+            applyContext,
+            lwopId,
+            lwopCancellationId,
+            `apply-lwop-${suffix}`,
+          ),
+        ).rejects.toMatchObject({
+          code,
+          statusCode: failureKind === 'RETRYABLE' ? 503 : 409,
+          message: expect.stringContaining('Payroll payrollRefused the test correction.'),
+        });
+        const payrollRefused = await applications.findById(recorderContext, lwopId);
+        expect(payrollRefused!.application.status).toBe('CANCEL_REQUESTED');
+        expect(payrollRefused!.cancellations.at(-1)).toMatchObject({
+          decisionStatus: 'APPROVED',
+          effectStatus: 'FAILED',
+          lastEffectFailureCode: code,
+          lastEffectFailureKind: failureKind,
+          effects: [],
+        });
+        await expect(
+          admin.payrollInput.findUniqueOrThrow({ where: { id: lwopInputId } }),
+        ).resolves.toMatchObject({ status: 'PENDING', sourceCorrectionKey: null });
+        await expect(
+          admin.attendancePostedLeaveInput.count({
+            where: {
+              agencyId: agency.id,
+              sourceType: 'LeaveCancellation',
+              sourceId: lwopCancellationId,
+            },
+          }),
+        ).resolves.toBe(0);
+      }
+
+      // A pending input no payroll uses: Payroll cancels it under the effect's
+      // key, and the retry under the same Idempotency-Key applies.
+      const lwopApplied = await applications.applyCancellation(
+        applyContext,
+        lwopId,
+        lwopCancellationId,
+        `apply-lwop-${suffix}`,
+      );
+      expect(lwopApplied.application.status).toBe('CANCELLED');
+      expect(lwopApplied.cancellations.at(-1)).toMatchObject({
+        effectStatus: 'APPLIED',
+        lastEffectFailureCode: null,
+        lastEffectFailureKind: null,
+      });
+      expect(await payrollEffects(lwopId)).toEqual([
+        expect.objectContaining({
+          effectKind: 'PAYROLL_CORRECTION',
+          effectKey: lwopCorrectionKey,
+          ownerRecordId: lwopInputId,
+          ownerStatus: 'WITHDRAWN',
+          payrollAdjustmentId: null,
+        }),
+      ]);
+      await expect(
+        admin.payrollInput.findUniqueOrThrow({ where: { id: lwopInputId } }),
+      ).resolves.toMatchObject({ status: 'CANCELLED', sourceCorrectionKey: lwopCorrectionKey });
+      // No payroll used it, so Payroll reports the withdrawal done; the posting reads it too.
+      const lwopCancelled = (await applications.findById(recorderContext, lwopId))!;
+      expect(lwopCancelled.cancellations.at(-1)!.effects.at(-1)!.payrollHandoff).toMatchObject({
+        payrollInputId: lwopInputId,
+        status: 'CANCELLED',
+        blockedPayrollPeriods: [],
+        payrollAdjustment: null,
+      });
+      expect(lwopCancelled.versions.at(-1)!.posting!.effects.at(-1)!.payrollHandoff).toMatchObject({
+        payrollInputId: lwopInputId,
+        status: 'CANCELLED',
+      });
+      // A Payroll effect must name what Payroll recorded under its key.
+      await expect(
+        admin.leaveCancellationEffect.create({
+          data: {
+            agencyId: agency.id,
+            leaveCancellationId: lwopCancellationId,
+            effectKind: 'PAYROLL_CORRECTION',
+            effectKey: `${lwopCorrectionKey}:forged`,
+            ownerRecordId: lwopInputId,
+            ownerStatus: 'WITHDRAWN',
+          },
+        }),
+      ).rejects.toThrow(/withdrawn under its key/);
+
+      // Partial, before consumption: the retained dates come back as a
+      // replacement input naming the cancelled one.
+      const lwopPartialMonday = nextMonday(105);
+      const partialPending = await postLeaveWithoutPay(
+        lwopPartialMonday,
+        addDays(lwopPartialMonday, 2),
+        'lwop-partial',
+      );
+      const partialPendingCancellation = await approveCancellation(partialPending.id, {
+        allocationLineId: partialPending.line.id,
+        dateFrom: addDays(lwopPartialMonday, 2),
+        dateTo: addDays(lwopPartialMonday, 2),
+        quantity: '1',
+      });
+      await applications.applyCancellation(
+        applyContext,
+        partialPending.id,
+        partialPendingCancellation,
+        `apply-lwop-partial-${suffix}`,
+      );
+      const partialKey = `leave-cancellation:${partialPendingCancellation}:${partialPending.line.id}`;
+      const [partialWithdrawal, partialReplacement] = await payrollEffects(partialPending.id);
+      expect(partialWithdrawal).toMatchObject({
+        effectKind: 'PAYROLL_CORRECTION',
+        effectKey: `${partialKey}:payroll`,
+        ownerRecordId: partialPending.payrollInputId,
+        ownerStatus: 'WITHDRAWN',
+      });
+      expect(partialReplacement).toMatchObject({
+        effectKind: 'PAYROLL_REPLACEMENT',
+        effectKey: `${partialKey}:payroll-replacement`,
+        ownerStatus: 'ACCEPTED',
+      });
+      await expect(
+        admin.payrollInput.findUniqueOrThrow({ where: { id: partialPending.payrollInputId } }),
+      ).resolves.toMatchObject({ status: 'CANCELLED' });
+      const pendingReplacement = await admin.payrollInput.findUniqueOrThrow({
+        where: { id: partialReplacement!.ownerRecordId },
+      });
+      expect(pendingReplacement).toMatchObject({
+        employeeId: employee.id,
+        sourceModule: 'LEAVE',
+        inputKind: 'LEAVE_WITHOUT_PAY',
+        sourceKey: `${partialKey}:payroll-replacement`,
+        sourceType: 'LeaveCancellation',
+        sourceId: partialPendingCancellation,
+        status: 'PENDING',
+        replacesPayrollInputId: partialPending.payrollInputId,
+        payloadSnapshot: {
+          allocationLineId: partialPending.line.id,
+          unitCode: 'WORKING_DAY',
+          workDates: [
+            { workDate: lwopPartialMonday, quantity: '1.0000' },
+            { workDate: addDays(lwopPartialMonday, 1), quantity: '1.0000' },
+          ],
+        },
+      });
+      expect(pendingReplacement.quantity!.toFixed(4)).toBe('2.0000');
+      expect(pendingReplacement.effectiveDate.toISOString().slice(0, 10)).toBe(lwopPartialMonday);
+
+      // A pending input a live payroll uses: Payroll cancels it and blocks the
+      // period until it is returned and recalculated.
+      const liveMonday = nextMonday(112);
+      const live = await postLeaveWithoutPay(liveMonday, addDays(liveMonday, 1), 'lwop-live');
+      const livePeriod = await payrollPeriod('LIVE', 'FOR_REVIEW', liveMonday, liveMonday);
+      const liveCancellation = await approveCancellation(live.id);
+      await applications.applyCancellation(
+        applyContext,
+        live.id,
+        liveCancellation,
+        `apply-lwop-live-${suffix}`,
+      );
+      expect(await payrollEffects(live.id)).toEqual([
+        expect.objectContaining({ ownerRecordId: live.payrollInputId, ownerStatus: 'WITHDRAWN' }),
+      ]);
+      await expect(
+        admin.payrollException.findMany({
+          where: { agencyId: agency.id, payrollPeriodId: livePeriod.id },
+          select: { exceptionType: true, severity: true, employeeId: true },
+        }),
+      ).resolves.toEqual([
+        { exceptionType: 'PAYROLL_INPUT_WITHDRAWN', severity: 'BLOCKING', employeeId: employee.id },
+      ]);
+      // The input is cancelled, but the live payroll that used it stays blocked
+      // until it is recalculated, so the correction is not done yet.
+      const liveHandoff = async () => (await payrollEffects(live.id))[0]!.payrollHandoff;
+      await expect(liveHandoff()).resolves.toEqual({
+        payrollInputId: live.payrollInputId,
+        sourceKey: expect.any(String),
+        status: 'CANCELLED',
+        blockedPayrollPeriods: [{ id: livePeriod.id, code: livePeriod.code, status: 'FOR_REVIEW' }],
+        payrollAdjustment: null,
+      });
+      await seedPayroll((transaction) =>
+        transaction.payrollPeriod.update({
+          where: { id: livePeriod.id },
+          data: { status: 'DRAFT' },
+        }),
+      );
+      // Returned but not yet recalculated: its current version still uses the input.
+      await expect(liveHandoff()).resolves.toMatchObject({
+        blockedPayrollPeriods: [{ id: livePeriod.id, status: 'DRAFT' }],
+      });
+      // A recalculation moves the period to a version that no longer reads it.
+      await seedPayroll((transaction) =>
+        transaction.payrollPeriod.update({
+          where: { id: livePeriod.id },
+          data: { calculationVersion: 2 },
+        }),
+      );
+      await expect(liveHandoff()).resolves.toMatchObject({ blockedPayrollPeriods: [] });
+
+      // Consumed by a finalized payroll, whole and partial: the inputs stay
+      // CONSUMED and Payroll records both withdrawals in the Employee's one
+      // Payroll Adjustment against that payroll.
+      const consumedMonday = nextMonday(119);
+      const consumedWhole = await postLeaveWithoutPay(
+        consumedMonday,
+        addDays(consumedMonday, 1),
+        'lwop-consumed-whole',
+      );
+      const consumedPartial = await postLeaveWithoutPay(
+        addDays(consumedMonday, 7),
+        addDays(consumedMonday, 9),
+        'lwop-consumed-partial',
+      );
+      const finalized = await payrollPeriod(
+        'FINALIZED',
+        'FINALIZED',
+        consumedMonday,
+        addDays(consumedMonday, 13),
+      );
+      await consume(consumedWhole.payrollInputId, finalized.id);
+      await consume(consumedPartial.payrollInputId, finalized.id);
+      const consumedWholeCancellation = await approveCancellation(consumedWhole.id);
+      await applications.applyCancellation(
+        applyContext,
+        consumedWhole.id,
+        consumedWholeCancellation,
+        `apply-lwop-consumed-whole-${suffix}`,
+      );
+      const consumedPartialCancellation = await approveCancellation(consumedPartial.id, {
+        allocationLineId: consumedPartial.line.id,
+        dateFrom: addDays(consumedMonday, 9),
+        dateTo: addDays(consumedMonday, 9),
+        quantity: '1',
+      });
+      await applications.applyCancellation(
+        applyContext,
+        consumedPartial.id,
+        consumedPartialCancellation,
+        `apply-lwop-consumed-partial-${suffix}`,
+      );
+      const adjustment = await admin.payrollAdjustment.findFirstOrThrow({
+        where: { agencyId: agency.id, originalPayrollPeriodId: finalized.id },
+      });
+      expect(adjustment).toMatchObject({ employeeId: employee.id, status: 'OPEN' });
+      const [wholeDeferral] = await payrollEffects(consumedWhole.id);
+      expect(wholeDeferral).toMatchObject({
+        effectKind: 'PAYROLL_CORRECTION',
+        effectKey: `leave-cancellation:${consumedWholeCancellation}:${consumedWhole.line.id}:payroll`,
+        ownerRecordId: consumedWhole.payrollInputId,
+        ownerStatus: 'DEFERRED',
+        payrollAdjustmentId: adjustment.id,
+        // Deferred: the input stays consumed and the withdrawal waits in the open adjustment.
+        payrollHandoff: {
+          payrollInputId: consumedWhole.payrollInputId,
+          sourceKey: expect.any(String),
+          status: 'CONSUMED',
+          blockedPayrollPeriods: [],
+          payrollAdjustment: { id: adjustment.id, status: 'OPEN' },
+        },
+      });
+      const [partialDeferral, consumedReplacement] = await payrollEffects(consumedPartial.id);
+      expect(partialDeferral).toMatchObject({
+        ownerRecordId: consumedPartial.payrollInputId,
+        ownerStatus: 'DEFERRED',
+        payrollAdjustmentId: adjustment.id,
+      });
+      expect(consumedReplacement).toMatchObject({
+        effectKind: 'PAYROLL_REPLACEMENT',
+        ownerStatus: 'ACCEPTED',
+        payrollHandoff: { status: 'PENDING', payrollAdjustment: null },
+      });
+      await expect(
+        admin.payrollInput.findMany({
+          where: { id: { in: [consumedWhole.payrollInputId, consumedPartial.payrollInputId] } },
+          select: { status: true, consumedByPayrollPeriodId: true, sourceCorrectionKey: true },
+        }),
+      ).resolves.toEqual([
+        { status: 'CONSUMED', consumedByPayrollPeriodId: finalized.id, sourceCorrectionKey: null },
+        { status: 'CONSUMED', consumedByPayrollPeriodId: finalized.id, sourceCorrectionKey: null },
+      ]);
+      await expect(
+        admin.payrollAdjustmentCause.findMany({
+          where: { agencyId: agency.id, payrollAdjustmentId: adjustment.id },
+          orderBy: { createdAt: 'asc' },
+          select: { origin: true, payrollInputId: true, sourceCorrectionKey: true },
+        }),
+      ).resolves.toEqual([
+        {
+          origin: 'SOURCE_CORRECTION',
+          payrollInputId: consumedWhole.payrollInputId,
+          sourceCorrectionKey: wholeDeferral!.effectKey,
+        },
+        {
+          origin: 'SOURCE_CORRECTION',
+          payrollInputId: consumedPartial.payrollInputId,
+          sourceCorrectionKey: partialDeferral!.effectKey,
+        },
+      ]);
+      await expect(
+        admin.payrollInput.findUniqueOrThrow({ where: { id: consumedReplacement!.ownerRecordId } }),
+      ).resolves.toMatchObject({
+        status: 'PENDING',
+        replacesPayrollInputId: consumedPartial.payrollInputId,
+        payloadSnapshot: {
+          workDates: [
+            { workDate: addDays(consumedMonday, 7), quantity: '1.0000' },
+            { workDate: addDays(consumedMonday, 8), quantity: '1.0000' },
+          ],
+        },
+      });
+      // The deferred correction reads pending until a payroll posts the adjustment.
+      const carrier = await payrollPeriod(
+        'CARRIER',
+        'FINALIZED',
+        addDays(consumedMonday, 14),
+        addDays(consumedMonday, 27),
+      );
+      await seedPayroll((transaction) =>
+        transaction.payrollAdjustment.update({
+          where: { id: adjustment.id },
+          data: { status: 'POSTED', postedByPayrollPeriodId: carrier.id, postedAt: new Date() },
+        }),
+      );
+      expect((await payrollEffects(consumedWhole.id))[0]!.payrollHandoff).toMatchObject({
+        status: 'CONSUMED',
+        payrollAdjustment: { id: adjustment.id, status: 'POSTED' },
+      });
 
       // Separate requested periods stay separate through Attendance (#456).
       const splitMonday = nextMonday(52);
@@ -4031,6 +4670,13 @@ it.skipIf(!enabled)(
         await transaction.attendanceDay.deleteMany({ where: { agencyId: { in: agencyIds } } });
         await transaction.attendancePeriod.deleteMany({ where: { agencyId: { in: agencyIds } } });
         await transaction.leavePostingEffect.deleteMany({ where: { agencyId: { in: agencyIds } } });
+        await transaction.payrollException.deleteMany({ where: { agencyId: { in: agencyIds } } });
+        await transaction.payrollAdjustmentCause.deleteMany({
+          where: { agencyId: { in: agencyIds } },
+        });
+        await transaction.payrollAdjustment.deleteMany({ where: { agencyId: { in: agencyIds } } });
+        await transaction.payrollInput.deleteMany({ where: { agencyId: { in: agencyIds } } });
+        await transaction.payrollPeriod.deleteMany({ where: { agencyId: { in: agencyIds } } });
         await transaction.attendancePostedLeaveInput.deleteMany({
           where: { agencyId: { in: agencyIds } },
         });

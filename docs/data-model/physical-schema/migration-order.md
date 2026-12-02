@@ -279,6 +279,9 @@ Create:
    certification, funding, posting, adjustment, and line tables
 10. the Terminal Leave Input assessment, snapshot, line, and handoff-outcome
     tables
+11. `attendance_deficit_charges`, once `payroll_inputs` exists (#340, migration 0155)
+12. the Payroll effects of `leave_cancellation_effects`, once `payroll_adjustment_causes` exists
+    (#228, migration 0203)
 
 Payroll Input identifiers remain application-validated until the Payroll tables
 exist. Separation source identities remain polymorphic and are validated through
@@ -286,7 +289,8 @@ the Separation application service.
 
 Attach immutable triggers to ledger entries, terminal commitments, submitted
 versions, material assessments and determinations, certifications, postings,
-applied adjustments, terminal input snapshots, and append-only handoff outcomes.
+applied adjustments, Attendance Deficit Charges, terminal input snapshots, and
+append-only handoff outcomes.
 
 ---
 
@@ -315,24 +319,41 @@ Grant `overtime.cto.approve` and `overtime.cto.reject` after the CTO Request tab
 
 Create:
 
-1. `salary_schedules`
+1. `national_payroll_rule_versions`
 2. `salary_grade_rates`
 3. `pay_components`
-4. `pay_component_rule_versions`
-5. `employee_compensations`
-6. `payroll_inputs`
-7. `payroll_periods`
-8. `payroll_rule_snapshots`
-9. `payroll_employees`
-10. `payroll_lines`
-11. `contribution_lines`
-12. `tax_lines`
-13. `loan_deduction_lines`
-14. `payroll_exceptions`
-15. `payroll_adjustments`
-16. `payslips`
-17. `remittance_schedules`
-18. `payment_exports`
+4. `agency_payroll_applicabilities` (0159, #618)
+5. `payroll_periods` (0153, #333), with the deferred `payroll_inputs.consumed_by_payroll_period_id` foreign key; its void guards (0194, #358); the Cashier's period read grant (0202, #644)
+6. `payroll_period_components` (0153, #333)
+7. `payroll_period_actors` (0153, #333)
+8. `payroll_certifications` (0168, #334), its approval columns, and `payroll_periods.finalized_by_membership_id` (0193, #639)
+9. `authorized_payroll_component_inputs` (0156, #346), and its `payroll_periods` foreign key (0157)
+10. `payroll_inputs`
+11. `deduction_obligations` (0158, #352)
+12. `payroll_rule_snapshots` (0153, #333)
+13. `payroll_rule_snapshot_items` (0153, #333), its authorized-input reference (0157, #346), and its applicability reference (0159, #618)
+14. `payroll_employees`
+15. `payroll_exceptions`
+16. `payroll_holds`
+17. `payroll_adjustments`
+18. `payroll_adjustment_causes`
+19. `payroll_lines`
+20. `payroll_line_sources`
+21. `payroll_consumed_attendance_facts`
+22. `contribution_lines`
+23. `tax_lines`
+24. `loan_deduction_lines`
+25. `payslips` (0185, #336; release and withholding 0191, #640; Agency-wide read grant 0197, #641)
+26. `remittance_schedules`
+27. `payment_exports`
+28. `payment_instructions`
+29. `disbursement_outcomes` (0192, #642)
+30. `legacy_register_comparisons` (0195, #359)
+31. `legacy_register_differences` (0195, #359)
+
+The first three are platform-wide: no `agency_id`, no Agency policy, `SELECT`
+only for `hris_app`, and rows loaded by the `hris_operator` command (#328, ADR
+0013).
 
 Add deferred FKs:
 
@@ -344,8 +365,9 @@ Add deferred FKs:
 Attach:
 
 - finalized-payroll mutation trigger;
+- National Payroll Rule Version and salary grade rate immutability;
 - rule-snapshot immutability;
-- payroll line immutability;
+- payroll result and line immutability once a calculation completes;
 - total reconciliation checks through finalization function.
 
 ---
@@ -454,13 +476,12 @@ Seed only stable baseline data:
 - role templates;
 - government leave-type templates;
 - standard workflow status references if reference tables are used;
-- baseline pay-component templates;
 - document classifications;
 - audit action codes.
 
 Do not hard-code current statutory rates as timeless seed data.
 
-Salary schedules, contribution tables, and tax rules are versioned agency/configuration data.
+Salary schedules, contribution tables, and tax rules are immutable, effective-dated National Payroll Rule Versions (#27). They and the pay component catalogue are not seed data: the `hris_operator` command loads each from a reviewed file that cites the research register (#328, ADR 0013).
 
 ---
 
@@ -498,7 +519,8 @@ audit event DELETE fails
 ```text
 one active incumbent per position
 one active leave account per type
-one employee result per payroll period
+one employee result per payroll period and calculation version
+one regular payroll period per month, and one open at a time
 one current attendance result per employee/date
 ```
 

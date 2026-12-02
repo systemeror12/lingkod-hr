@@ -2,13 +2,42 @@
  * Seeds the protected shell and the E2E fixtures (`pnpm --filter @lingkod-hr/database
  * e2e:seed:shell`). Search for these anchors to reach each part:
  * - `seed()`: the Work Queue Agency `E2E-WORK-QUEUE`. `resetProfile(agency)` and the
- *   `deleteMany` transaction after the `seedInvitation` calls clear its rows, Overtime and COC
- *   included, under `session_replication_role = 'replica'` so immutability triggers allow it.
+ *   `deleteMany` transaction after the `seedInvitation` calls clear its rows, Overtime, COC, and
+ *   Payroll Periods with their calculations included, under `session_replication_role = 'replica'`
+ *   so immutability triggers allow it.
  *   Marisol Santos holds the roles in the `for (const roleCode` loop. Approval routes are the
  *   `routeCode:` entries. Employees include `E2E-0001` (Alex Rivera), `E2E-PA-001`, and
  *   `E2E-MOVE-001`. `E2E-FOREIGN-RECORDS` and `FOREIGN-0001` back Agency isolation checks.
  * - `seedDtrFixture()`: its own Agency `E2E-DTR`, Employee `E2E-DTR-0001`, and Attendance Period
  *   `E2E-DTR-2026-01`, locked through route `DTR-PERIOD-LOCK`.
+ * - `seedSyntheticRuleVersions()`: platform-wide National Payroll Rule Versions `E2E-SYNTHETIC-*`,
+ *   in effect only in 2850 so no real schedule or test date meets them. Their rates are not rates.
+ * - `seedPayrollReviewFixture()`: Payroll Period `E2E-REVIEW-2850-CLOTHING` in the Work Queue
+ *   Agency, For review at calculation version 1 with Alex Rivera's one zero payslip, prepared by
+ *   Marisol Santos. One User per review function acts on it (payroll-review.spec.ts):
+ *   `payroll.certifier@` (HR Certifier), `payroll.budget@` (Budget Officer),
+ *   `payroll.accounting@` (Accounting Reviewer), and `payroll.approver@` (Payroll Approver).
+ *   Evidence `E2E-PAYROLL-REVIEW-EVIDENCE` has a fixed Document Version ID.
+ *   `payroll.void.approver@` (Payroll Approver, Teresa Villanueva) approves voids only.
+ * - `seedPayrollCorrectionsFixture()`: in the Work Queue Agency, Finalized Payroll Periods
+ *   `E2E-CORRECTION-2850-CLOTHING`, whose Payroll Adjustment for Alex Rivera waits Open on a Leave
+ *   source correction, and `E2E-CORRECTION-2851-02`, the latest regular period, to void and replace
+ *   (payroll-corrections.spec.ts). The review fixture's Users act on both; amounts are synthetic.
+ * - `seedPayslipReleaseFixture()`: its own Agency `E2E-PAYSLIPS` and Payroll Period
+ *   `E2E-PAYSLIP-2849-CLOTHING`, Finalized by `payslip.approver@` (Payroll Approver), with two zero
+ *   payslips Ready at fixed Payslip IDs (payslip-release.spec.ts). Employee-role Users read their
+ *   own: `payslip.employee@` is linked to `E2E-PAYSLIP-0001` and `payslip.other@` to
+ *   `E2E-PAYSLIP-0002`.
+ * - `seedPaymentExportFixture()`: its own Agency `E2E-PAYMENT-EXPORT` with two Finalized periods
+ *   (payment-export.spec.ts). `E2E-PAYEXPORT-2848-CLOTHING` pays `E2E-PAYEXPORT-0001` 1,000.00 to a
+ *   verified Payroll Bank Account; `E2E-PAYEXPORT-2848-BLOCKED` pays `E2E-PAYEXPORT-0002`, who has
+ *   none, so its export is blocked. `payment.cashier@` (Cashier) generates and records outcomes;
+ *   `payment.preparer@` (Payroll Preparer) corrects the rejected destination; `payment.approver@`
+ *   finalized both. Its amounts establish no rule.
+ * - `seedLegacyRegisterComparisonFixture()`: its own Agency `E2E-LEGACY-REGISTER` and Payroll
+ *   Period `E2E-LEGACY-2848-CLOTHING`, Finalized, whose Employees `E2E-LEGACY-0001` and
+ *   `E2E-LEGACY-0002` each have one synthetic clothing allowance line. `legacy.preparer@` (Payroll
+ *   Preparer) compares legacy registers with it (legacy-register-comparison.spec.ts).
  * - `seededUserEmails` and `seedLocalCredentials()`: each seeded User's local passphrase, TOTP
  *   factor, and Recovery Codes, as the README documents.
  */
@@ -21,7 +50,7 @@ import {
   permissionsRequireMfa,
   sealTotpSecret,
 } from '@lingkod-hr/auth';
-import { getConfig, parseProtectedValueKey } from '@lingkod-hr/config';
+import { encryptProtectedValue, getConfig, parseProtectedValueKey } from '@lingkod-hr/config';
 
 if (process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production') {
   throw new Error('The protected-shell seed holds local-only credentials and refuses production.');
@@ -58,6 +87,128 @@ const factorResetCandidateEmail = 'factor.reset.candidate@example.test';
 // The same officer locks and unlocks this HRMO Administrator; each seed run unlocks them.
 const userLockCandidateEmail = 'user.lock.candidate@example.test';
 const seedPhase5Access = process.env.PHASE5_ACCESS_FIXTURES === 'true';
+/**
+ * One User per payroll review function, so the one-function rule (#330) never stops the review
+ * E2E. Marisol Santos prepared the seeded period and holds Budget Officer too, so she reviews
+ * nothing on it.
+ */
+const payrollReviewers = [
+  { email: 'payroll.certifier@example.test', name: 'Celia Navarro', role: 'hr_certifier' },
+  { email: 'payroll.budget@example.test', name: 'Bernardo Lim', role: 'budget_officer' },
+  {
+    email: 'payroll.accounting@example.test',
+    name: 'Aurora Bautista',
+    role: 'accounting_reviewer',
+  },
+  { email: 'payroll.approver@example.test', name: 'Paolo Mendoza', role: 'payroll_approver' },
+  // A second Payroll Approver, who approves Paolo Mendoza's void request (payroll-corrections.spec.ts).
+  {
+    email: 'payroll.void.approver@example.test',
+    name: 'Teresa Villanueva',
+    role: 'payroll_approver',
+  },
+] as const;
+const payrollReviewPeriodId = 'a9a00000-0000-4000-8000-000000000001';
+const payrollReviewEvidenceDocumentId = 'a9a00000-0000-4000-8000-000000000002';
+/** Repeated in apps/web/e2e/payroll-review.spec.ts, which types it as checkpoint evidence. */
+const payrollReviewEvidenceVersionId = 'a9a00000-0000-4000-8000-000000000003';
+/** The payroll corrections journey's fixed rows (payroll-corrections.spec.ts). */
+const payrollCorrectionsFixture = {
+  originalPeriodId: 'a9a00000-0000-4000-8000-000000000101',
+  voidPeriodId: 'a9a00000-0000-4000-8000-000000000102',
+  payrollInputId: 'a9a00000-0000-4000-8000-000000000103',
+  leaveApplicationId: 'a9a00000-0000-4000-8000-000000000104',
+  adjustmentId: 'a9a00000-0000-4000-8000-000000000105',
+} as const;
+/**
+ * The payslip release journey's own Agency (payslip-release.spec.ts), so no other spec counts its
+ * linked Employees or Documents. Its Payroll Approver finalized the period; each reader is an
+ * Employee-role User linked to their own Employee with one Ready Payslip at fixed ids, repeated in
+ * the spec. The spec releases the owner's and withholds the other's.
+ */
+const payslipFixture = {
+  agencyId: 'a9b00000-0000-4000-8000-0000000000a0',
+  periodId: 'a9b00000-0000-4000-8000-000000000001',
+  approver: { email: 'payslip.approver@example.test', name: 'E2E Payslip Approver' },
+  readers: [
+    {
+      email: 'payslip.employee@example.test',
+      name: 'E2E Payslip Owner',
+      employeeId: 'a9b00000-0000-4000-8000-0000000000e1',
+      employeeNumber: 'E2E-PAYSLIP-0001',
+      resultId: 'a9b00000-0000-4000-8000-000000000002',
+      payslipId: 'a9b00000-0000-4000-8000-000000000003',
+      documentId: 'a9b00000-0000-4000-8000-000000000004',
+      versionId: 'a9b00000-0000-4000-8000-000000000005',
+    },
+    {
+      email: 'payslip.other@example.test',
+      name: 'E2E Payslip Other',
+      employeeId: 'a9b00000-0000-4000-8000-0000000000e2',
+      employeeNumber: 'E2E-PAYSLIP-0002',
+      resultId: 'a9b00000-0000-4000-8000-000000000006',
+      payslipId: 'a9b00000-0000-4000-8000-000000000007',
+      documentId: 'a9b00000-0000-4000-8000-000000000008',
+      versionId: 'a9b00000-0000-4000-8000-000000000009',
+    },
+  ],
+} as const;
+
+/**
+ * The Payment Export journey's own Agency (payment-export.spec.ts), so no other spec counts its
+ * Employees, accounts, or exports. Ids are fixed and repeated in the spec.
+ */
+const paymentExportFixture = {
+  agencyId: 'a9c00000-0000-4000-8000-0000000000a0',
+  cashier: { email: 'payment.cashier@example.test', name: 'E2E Payment Cashier' },
+  preparer: { email: 'payment.preparer@example.test', name: 'E2E Payment Preparer' },
+  approver: { email: 'payment.approver@example.test', name: 'E2E Payment Approver' },
+  periods: [
+    {
+      id: 'a9c00000-0000-4000-8000-000000000001',
+      code: 'E2E-PAYEXPORT-2848-CLOTHING',
+      employee: {
+        id: 'a9c00000-0000-4000-8000-0000000000e1',
+        number: 'E2E-PAYEXPORT-0001',
+        name: 'E2E Payment Payee',
+        resultId: 'a9c00000-0000-4000-8000-000000000002',
+      },
+      account: { id: 'a9c00000-0000-4000-8000-000000000003', number: '0011223344' },
+    },
+    {
+      id: 'a9c00000-0000-4000-8000-000000000011',
+      code: 'E2E-PAYEXPORT-2848-BLOCKED',
+      employee: {
+        id: 'a9c00000-0000-4000-8000-0000000000e2',
+        number: 'E2E-PAYEXPORT-0002',
+        name: 'E2E Payment Unbanked',
+        resultId: 'a9c00000-0000-4000-8000-000000000012',
+      },
+      account: null,
+    },
+  ],
+} as const;
+
+/**
+ * The legacy register comparison journey's own Agency (legacy-register-comparison.spec.ts), so no
+ * other spec lists its Finalized period or comparisons. Its amounts are synthetic, establish no
+ * rule, and are repeated in the spec's register files under apps/web/e2e/fixtures/.
+ */
+const legacyRegisterFixture = {
+  agencyId: 'a9d00000-0000-4000-8000-0000000000a0',
+  periodId: 'a9d00000-0000-4000-8000-000000000001',
+  preparer: { email: 'legacy.preparer@example.test', name: 'E2E Legacy Register Preparer' },
+  employees: [
+    {
+      id: 'a9d00000-0000-4000-8000-0000000000e1',
+      number: 'E2E-LEGACY-0001',
+      name: 'E2E Ana Reyes',
+    },
+    { id: 'a9d00000-0000-4000-8000-0000000000e2', number: 'E2E-LEGACY-0002', name: 'E2E Ben Cruz' },
+  ],
+  /** Each Employee's one finalized clothing allowance line. */
+  amount: '1000.0000',
+} as const;
 
 /**
  * Local-only sign-in credentials, documented in the README. Every seeded User gets the passphrase;
@@ -90,6 +241,13 @@ const seededUserEmails = [
   securityOfficerEmail,
   factorResetCandidateEmail,
   userLockCandidateEmail,
+  ...payrollReviewers.map(({ email }) => email),
+  payslipFixture.approver.email,
+  ...payslipFixture.readers.map(({ email }) => email),
+  paymentExportFixture.cashier.email,
+  paymentExportFixture.preparer.email,
+  paymentExportFixture.approver.email,
+  legacyRegisterFixture.preparer.email,
 ];
 
 function manilaToday(): string {
@@ -931,8 +1089,13 @@ async function seed(): Promise<void> {
     await transaction.payrollMonetizationAdjustmentOutcome.deleteMany({
       where: { agencyId: agency.id },
     });
-    await transaction.payrollMonetizationEarningInput.deleteMany({
-      where: { agencyId: agency.id },
+    // phase-7-leave-applications.spec.ts posts leave without pay and phase-8-overtime-service.spec.ts
+    // certifies overtime pay; a later run's payroll must not take up their pending inputs.
+    await transaction.payrollInput.deleteMany({
+      where: {
+        agencyId: agency.id,
+        inputKind: { in: ['MONETIZATION_EARNING', 'LEAVE_WITHOUT_PAY', 'OVERTIME_HOURS'] },
+      },
     });
     await transaction.monetizationAdjustmentLine.deleteMany({ where: { agencyId: agency.id } });
     await transaction.monetizationAdjustment.deleteMany({ where: { agencyId: agency.id } });
@@ -1064,6 +1227,28 @@ async function seed(): Promise<void> {
     await transaction.plantillaPosition.deleteMany({ where: { agencyId: agency.id } });
     await transaction.governmentIdentifier.deleteMany({ where: { agencyId: agency.id } });
     await transaction.payrollBankAccount.deleteMany({ where: { agencyId: agency.id } });
+    // payroll-periods.spec.ts creates and calculates Payroll Periods; each run starts with none.
+    await transaction.payrollLineSource.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollLine.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.contributionLine.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollException.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollEmployee.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollRuleSnapshotItem.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollRuleSnapshot.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payslip.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollExportCheckpointReview.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.certifiedPayrollReviewExport.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollCertification.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollPeriodActor.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollPeriodComponent.deleteMany({ where: { agencyId: agency.id } });
+    // payroll-corrections.spec.ts opens and posts Payroll Adjustments against these periods.
+    await transaction.payrollAdjustmentCause.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollAdjustment.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.payrollPeriod.deleteMany({ where: { agencyId: agency.id } });
+    await transaction.authorizedPayrollComponentInput.deleteMany({
+      where: { agencyId: agency.id },
+    });
+    await transaction.agencyPayrollApplicability.deleteMany({ where: { agencyId: agency.id } });
     await transaction.salnComplianceRecord.deleteMany({ where: { agencyId: agency.id } });
     await transaction.employeeDocument.deleteMany({ where: { agencyId: agency.id } });
     await transaction.pdsOutputArtifact.deleteMany({ where: { agencyId: agency.id } });
@@ -1122,6 +1307,8 @@ async function seed(): Promise<void> {
     await transaction.leaveLedgerEntry.deleteMany({ where: { agencyId: agency.id } });
     await transaction.leaveCreditCommitment.deleteMany({ where: { agencyId: agency.id } });
     await transaction.leaveAccountOpening.deleteMany({ where: { agencyId: agency.id } });
+    // Replica mode skips foreign keys, so an assessment left here would outlive its Employee.
+    await transaction.mandatoryLeaveAssessment.deleteMany({ where: { agencyId: agency.id } });
     await transaction.leaveAccount.deleteMany({ where: { agencyId: agency.id } });
     await transaction.leavePolicyAuthority.deleteMany({ where: { agencyId: agency.id } });
     await transaction.leavePolicyVersion.deleteMany({ where: { agencyId: agency.id } });
@@ -1169,6 +1356,7 @@ async function seed(): Promise<void> {
               'E2E-LEAVE-NATIONAL-RULE',
               'E2E-LEAVE-AGENCY-CONFIG',
               'E2E-SENSITIVE-EVIDENCE',
+              'E2E-PAYROLL-AUTHORITY',
             ],
           },
         },
@@ -1210,6 +1398,7 @@ async function seed(): Promise<void> {
             'E2E-LEAVE-NATIONAL-RULE',
             'E2E-LEAVE-AGENCY-CONFIG',
             'E2E-SENSITIVE-EVIDENCE',
+            'E2E-PAYROLL-AUTHORITY',
           ],
         },
       },
@@ -1288,6 +1477,22 @@ async function seed(): Promise<void> {
       sensitiveEvidenceDocumentId,
       'HIGHLY_SENSITIVE',
     );
+    // The authority an Authorized Payroll Component Input names (payroll-inputs.spec.ts).
+    await evidence('E2E-PAYROLL-AUTHORITY', 'AGENCY_ISSUANCE', undefined, 'INTERNAL');
+    // A synthetic catalogue row that accepts an Authorized Payroll Component Input. It is not a
+    // national pay component and carries no rule.
+    await transaction.payComponent.upsert({
+      where: { code: 'E2E-AUTHORIZED-COMPONENT' },
+      update: {},
+      create: {
+        code: 'E2E-AUTHORIZED-COMPONENT',
+        name: 'E2E synthetic authorized component',
+        category: 'EARNING',
+        isConditional: true,
+        isGaaRevalidated: false,
+        acceptsAuthorizedInput: true,
+      },
+    });
     const standard = await transaction.qualificationStandard.create({
       data: {
         agencyId: agency.id,
@@ -2997,7 +3202,1003 @@ async function seed(): Promise<void> {
       },
     });
   });
+  // Rule versions first: the review fixture's snapshot must postdate them, or a fresh database
+  // reports them loaded after the snapshot and certification is refused.
+  await seedSyntheticRuleVersions();
+  await seedPayrollReviewFixture(agency.id, membership.id);
+  await seedPayrollCorrectionsFixture(agency.id, membership.id);
   await seedDtrFixture();
+  await seedPayslipReleaseFixture();
+  await seedPaymentExportFixture();
+  await seedLegacyRegisterComparisonFixture();
+}
+
+/**
+ * A Payroll Period For review and one User per review function (payroll-review.spec.ts). The
+ * period is written as a calculation leaves it, under `session_replication_role = 'replica'`, as
+ * no seed can run the calculation: a special period paying the cash clothing allowance, like the
+ * one payroll-periods.spec.ts calculates, whose one result (Alex Rivera) has no lines because no
+ * Agency grant is recorded. Its amounts are zero and establish no rule.
+ */
+async function seedPayrollReviewFixture(agencyId: string, preparerMembershipId: string) {
+  for (const reviewer of payrollReviewers) {
+    const user = await prisma.user.upsert({
+      where: { emailNormalized: reviewer.email },
+      update: {
+        displayName: reviewer.name,
+        globalStatus: 'ACTIVE',
+        lockedAt: null,
+        lockedByAgencyId: null,
+      },
+      create: {
+        emailNormalized: reviewer.email,
+        displayName: reviewer.name,
+        globalStatus: 'ACTIVE',
+        emailVerifiedAt: new Date(),
+      },
+    });
+    const membership =
+      (await prisma.agencyMembership.findFirst({ where: { agencyId, userId: user.id } })) ??
+      (await prisma.agencyMembership.create({
+        data: { agencyId, userId: user.id, status: 'ACTIVE', activatedAt: new Date() },
+      }));
+    const role = await prisma.role.findFirstOrThrow({
+      where: { agencyId: null, code: reviewer.role, status: 'ACTIVE' },
+    });
+    if (
+      !(await prisma.membershipRole.findFirst({
+        where: { agencyId, membershipId: membership.id, roleId: role.id },
+      }))
+    ) {
+      await prisma.membershipRole.create({
+        data: {
+          agencyId,
+          membershipId: membership.id,
+          roleId: role.id,
+          effectiveFrom: new Date('2026-01-01'),
+          assignedByMembershipId: preparerMembershipId,
+          reason: 'Payroll review E2E fixture',
+        },
+      });
+    }
+  }
+
+  const alex = await prisma.employee.findFirstOrThrow({
+    where: { agencyId, employeeNumber: 'E2E-0001' },
+    select: { id: true },
+  });
+  const clothing = await prisma.payComponent.findUniqueOrThrow({
+    where: { code: 'CLOTHING_ALLOWANCE' },
+    select: { id: true },
+  });
+  await prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+    // The Payroll Periods are cleared with the Agency's other rows; the evidence is this
+    // fixture's own.
+    await transaction.documentVersion.deleteMany({
+      where: { agencyId, documentId: payrollReviewEvidenceDocumentId },
+    });
+    await transaction.document.deleteMany({
+      where: { agencyId, id: payrollReviewEvidenceDocumentId },
+    });
+    await transaction.document.create({
+      data: {
+        id: payrollReviewEvidenceDocumentId,
+        agencyId,
+        documentNo: 'E2E-PAYROLL-REVIEW-EVIDENCE',
+        documentType: 'AGENCY_ISSUANCE',
+        classification: 'INTERNAL',
+        status: 'APPROVED',
+        createdByMembershipId: preparerMembershipId,
+        // Document lists sort newest first, and other specs pick the first evidence option, so
+        // this fixture is dated before theirs rather than written last on every run.
+        createdAt: new Date('2026-01-01'),
+      },
+    });
+    await transaction.documentVersion.create({
+      data: {
+        id: payrollReviewEvidenceVersionId,
+        agencyId,
+        documentId: payrollReviewEvidenceDocumentId,
+        versionNo: 1,
+        storageKey: 'e2e/E2E-PAYROLL-REVIEW-EVIDENCE',
+        contentHash: 'a'.repeat(64),
+        mimeType: 'application/pdf',
+        sizeBytes: 1,
+        createdByMembershipId: preparerMembershipId,
+        issuedAt: new Date('2026-01-01'),
+        createdAt: new Date('2026-01-01'),
+      },
+    });
+    await transaction.document.update({
+      where: { id: payrollReviewEvidenceDocumentId },
+      data: { currentVersionId: payrollReviewEvidenceVersionId },
+    });
+
+    await transaction.payrollPeriod.create({
+      data: {
+        id: payrollReviewPeriodId,
+        agencyId,
+        code: 'E2E-REVIEW-2850-CLOTHING',
+        runType: 'SPECIAL',
+        periodFrom: new Date('2850-01-01'),
+        periodTo: new Date('2850-12-31'),
+        cutoffAt: new Date('2850-01-01T00:00:00+08:00'),
+        paymentDate: new Date('2850-06-15'),
+        status: 'FOR_REVIEW',
+        calculationVersion: 1,
+        rowVersion: 3,
+        components: { create: { payComponentId: clothing.id } },
+      },
+    });
+    await transaction.payrollPeriodActor.create({
+      data: {
+        agencyId,
+        payrollPeriodId: payrollReviewPeriodId,
+        membershipId: preparerMembershipId,
+        payrollFunction: 'PREPARATION',
+      },
+    });
+    await transaction.payrollEmployee.create({
+      data: {
+        agencyId,
+        payrollPeriodId: payrollReviewPeriodId,
+        calculationVersion: 1,
+        employeeId: alex.id,
+        compensationBasisSnapshot: { status: 'INDETERMINATE', reason: 'MISSING_PAY_BASIS' },
+        status: 'CALCULATED',
+        calculationHash: createHash('sha256')
+          .update(`e2e-payroll-review:${payrollReviewPeriodId}:${alex.id}`)
+          .digest('hex'),
+      },
+    });
+  });
+}
+
+/**
+ * The payroll corrections journey (payroll-corrections.spec.ts) in the Work Queue Agency, after
+ * the review fixture, whose Users act here too. Rows are written as their commands leave them,
+ * under `session_replication_role = 'replica'`; the Work Queue reset clears them each run.
+ *
+ * - `E2E-CORRECTION-2850-CLOTHING`, Finalized by Paolo Mendoza. Alex Rivera's one synthetic line
+ *   is a ₱500.00 day without pay resting on a Leave Payroll Input it consumed. Leave later
+ *   withdrew that input, so a Payroll Adjustment waits Open with a `SOURCE_CORRECTION` cause, as
+ *   #650 leaves it. Recalculating the special period writes no such line, so the difference is a
+ *   positive ₱500.00 a supplemental payroll can carry. No Personnel record supplies a pay basis
+ *   (see payroll-periods.spec.ts), so no calculation here writes a non-zero line, and this fixture
+ *   stands in for one. Its amounts are synthetic and establish no rule.
+ * - `E2E-CORRECTION-2851-02`, a regular period Finalized by Paolo Mendoza with Alex Rivera's zero
+ *   payslip, later than any other regular period, so the spec can void and replace it.
+ */
+async function seedPayrollCorrectionsFixture(agencyId: string, preparerMembershipId: string) {
+  const fixture = payrollCorrectionsFixture;
+  const approver = await prisma.agencyMembership.findFirstOrThrow({
+    where: { agencyId, user: { emailNormalized: 'payroll.approver@example.test' } },
+    select: { id: true },
+  });
+  const alex = await prisma.employee.findFirstOrThrow({
+    where: { agencyId, employeeNumber: 'E2E-0001' },
+    select: { id: true },
+  });
+  const [clothing, daysWithoutPay] = await Promise.all([
+    prisma.payComponent.findUniqueOrThrow({
+      where: { code: 'CLOTHING_ALLOWANCE' },
+      select: { id: true },
+    }),
+    prisma.payComponent.findUniqueOrThrow({
+      where: { code: 'DAYS_WITHOUT_PAY' },
+      select: { id: true },
+    }),
+  ]);
+  const hash = (label: string) => createHash('sha256').update(label).digest('hex');
+  const finalizedAt = new Date('2026-11-02T01:00:00.000Z');
+  await prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+    // The Payroll Periods, lines, and adjustments are cleared with the Agency's other rows.
+    await transaction.payrollInput.deleteMany({ where: { agencyId, id: fixture.payrollInputId } });
+
+    for (const period of [
+      {
+        id: fixture.originalPeriodId,
+        code: 'E2E-CORRECTION-2850-CLOTHING',
+        runType: 'SPECIAL',
+        periodFrom: new Date('2850-01-01'),
+        periodTo: new Date('2850-12-31'),
+        cutoffAt: new Date('2850-01-01T00:00:00+08:00'),
+        paymentDate: new Date('2850-06-15'),
+        components: { create: { payComponentId: clothing.id } },
+      },
+      {
+        id: fixture.voidPeriodId,
+        code: 'E2E-CORRECTION-2851-02',
+        runType: 'REGULAR',
+        periodFrom: new Date('2851-02-01'),
+        periodTo: new Date('2851-02-28'),
+        cutoffAt: new Date('2851-02-20T00:00:00+08:00'),
+        paymentDate: new Date('2851-02-28'),
+      },
+    ]) {
+      await transaction.payrollPeriod.create({
+        data: {
+          ...period,
+          agencyId,
+          status: 'FINALIZED',
+          calculationVersion: 1,
+          rowVersion: 8,
+          finalizedAt,
+          finalizedByMembershipId: approver.id,
+        },
+      });
+      await transaction.payrollPeriodActor.createMany({
+        data: [
+          {
+            agencyId,
+            payrollPeriodId: period.id,
+            membershipId: preparerMembershipId,
+            payrollFunction: 'PREPARATION',
+          },
+          {
+            agencyId,
+            payrollPeriodId: period.id,
+            membershipId: approver.id,
+            payrollFunction: 'APPROVAL',
+          },
+        ],
+      });
+    }
+
+    await transaction.payrollEmployee.create({
+      data: {
+        agencyId,
+        payrollPeriodId: fixture.voidPeriodId,
+        calculationVersion: 1,
+        employeeId: alex.id,
+        compensationBasisSnapshot: { status: 'INDETERMINATE', reason: 'MISSING_PAY_BASIS' },
+        // As finalization leaves it.
+        status: 'FINALIZED',
+        calculationHash: hash(`e2e-payroll-correction:${fixture.voidPeriodId}:${alex.id}`),
+      },
+    });
+
+    await transaction.payrollInput.create({
+      data: {
+        id: fixture.payrollInputId,
+        agencyId,
+        employeeId: alex.id,
+        sourceModule: 'LEAVE',
+        inputKind: 'LEAVE_WITHOUT_PAY',
+        sourceKey: 'E2E-CORRECTION:LWOP-2850-03-02',
+        sourceType: 'LeaveApplication',
+        sourceId: fixture.leaveApplicationId,
+        effectiveDate: new Date('2850-03-02'),
+        quantity: '1',
+        status: 'CONSUMED',
+        payloadSnapshot: { synthetic: true },
+        payloadHash: hash('e2e-payroll-correction:lwop'),
+        acceptedAt: new Date('2026-10-20T01:00:00.000Z'),
+        consumedByPayrollPeriodId: fixture.originalPeriodId,
+      },
+    });
+    const result = await transaction.payrollEmployee.create({
+      data: {
+        agencyId,
+        payrollPeriodId: fixture.originalPeriodId,
+        calculationVersion: 1,
+        employeeId: alex.id,
+        compensationBasisSnapshot: { status: 'INDETERMINATE', reason: 'MISSING_PAY_BASIS' },
+        // As finalization leaves it.
+        status: 'FINALIZED',
+        grossAmount: '0',
+        totalDeductions: '500',
+        netAmount: '-500',
+        calculationHash: hash(`e2e-payroll-correction:${fixture.originalPeriodId}:${alex.id}`),
+      },
+    });
+    const line = await transaction.payrollLine.create({
+      data: {
+        agencyId,
+        payrollEmployeeId: result.id,
+        payComponentId: daysWithoutPay.id,
+        lineType: 'DEDUCTION',
+        quantity: '1',
+        amount: '500',
+        sourceSnapshot: { synthetic: true, unit: 'DAY', payrollInputId: fixture.payrollInputId },
+      },
+    });
+    await transaction.payrollLineSource.create({
+      data: { agencyId, payrollLineId: line.id, payrollInputId: fixture.payrollInputId },
+    });
+    await transaction.payrollAdjustment.create({
+      data: {
+        id: fixture.adjustmentId,
+        agencyId,
+        originalPayrollPeriodId: fixture.originalPeriodId,
+        employeeId: alex.id,
+        status: 'OPEN',
+        openedAt: new Date('2026-11-10T01:00:00.000Z'),
+      },
+    });
+    await transaction.payrollAdjustmentCause.create({
+      data: {
+        agencyId,
+        payrollAdjustmentId: fixture.adjustmentId,
+        origin: 'SOURCE_CORRECTION',
+        payrollInputId: fixture.payrollInputId,
+        sourceCorrectionKey: 'E2E-CORRECTION:LEAVE-CANCELLATION-2850-03-02',
+        createdAt: new Date('2026-11-10T01:00:00.000Z'),
+      },
+    });
+  });
+}
+
+/**
+ * The payslip release journey (payslip-release.spec.ts), in its own Agency like the DTR fixture:
+ * a Finalized Payroll Period with one Ready Payslip for each of two Employee-role Users linked to
+ * their Employees. Its Payroll Approver finalized it, so releasing claims a function they already
+ * hold. Each run clears the Agency's payroll rows and Employees and writes them again under
+ * `session_replication_role = 'replica'`, as generation leaves them: each Payslip names a Document
+ * whose stored file is not written, so its signed link opens nothing. Its Approvals before
+ * finalization are not seeded. The amounts are zero and establish no rule.
+ */
+async function seedPayslipReleaseFixture(): Promise<void> {
+  const agencyId = payslipFixture.agencyId;
+  const role = (code: string) =>
+    prisma.role.findFirstOrThrow({ where: { agencyId: null, code, status: 'ACTIVE' } });
+  const [approverRole, employeeRole, clothing] = await Promise.all([
+    role('payroll_approver'),
+    role('employee'),
+    prisma.payComponent.findUniqueOrThrow({
+      where: { code: 'CLOTHING_ALLOWANCE' },
+      select: { id: true },
+    }),
+  ]);
+  const people = [
+    { ...payslipFixture.approver, roleId: approverRole.id },
+    ...payslipFixture.readers.map((reader) => ({ ...reader, roleId: employeeRole.id })),
+  ];
+
+  await prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+    await transaction.agency.upsert({
+      where: { id: agencyId },
+      update: { status: 'ACTIVE' },
+      create: {
+        id: agencyId,
+        code: 'E2E-PAYSLIPS',
+        name: 'Payslip Release Journey Agency',
+        acronym: 'PSL',
+        agencyType: 'NGA',
+        status: 'ACTIVE',
+      },
+    });
+    const where = { agencyId };
+    // Release and withhold record idempotent Audit and Outbox Events keyed by the fixed payslip ids.
+    await transaction.auditEvent.deleteMany({ where });
+    await transaction.outboxEvent.deleteMany({ where });
+    await transaction.payslip.deleteMany({ where });
+    await transaction.payrollEmployee.deleteMany({ where });
+    await transaction.payrollPeriodActor.deleteMany({ where });
+    await transaction.payrollPeriodComponent.deleteMany({ where });
+    await transaction.payrollPeriod.deleteMany({ where });
+    // The fixture's Documents by id too: an earlier seed wrote them in the Work Queue Agency.
+    const documents = {
+      OR: [where, { id: { in: payslipFixture.readers.map((reader) => reader.documentId) } }],
+    };
+    await transaction.document.updateMany({ where: documents, data: { currentVersionId: null } });
+    await transaction.documentVersion.deleteMany({
+      where: {
+        OR: [
+          where,
+          { documentId: { in: payslipFixture.readers.map((reader) => reader.documentId) } },
+        ],
+      },
+    });
+    await transaction.document.deleteMany({ where: documents });
+    await transaction.agencyMembership.updateMany({ where, data: { employeeId: null } });
+    await transaction.employee.deleteMany({ where });
+  });
+
+  const memberships = new Map<string, string>();
+  for (const person of people) {
+    const user = await prisma.user.upsert({
+      where: { emailNormalized: person.email },
+      update: {
+        displayName: person.name,
+        globalStatus: 'ACTIVE',
+        lockedAt: null,
+        lockedByAgencyId: null,
+      },
+      create: {
+        emailNormalized: person.email,
+        displayName: person.name,
+        globalStatus: 'ACTIVE',
+        emailVerifiedAt: new Date(),
+      },
+    });
+    // These Users act only here. An earlier seed held them in the Work Queue Agency.
+    await prisma.agencyMembership.updateMany({
+      where: { userId: user.id, agencyId: { not: agencyId }, status: { not: 'DEACTIVATED' } },
+      data: { status: 'DEACTIVATED', deactivatedAt: new Date(), employeeId: null },
+    });
+    const membership =
+      (await prisma.agencyMembership.findFirst({
+        where: { agencyId, userId: user.id, status: 'ACTIVE' },
+      })) ??
+      (await prisma.agencyMembership.create({
+        data: { agencyId, userId: user.id, status: 'ACTIVE', activatedAt: new Date() },
+      }));
+    if (
+      !(await prisma.membershipRole.findFirst({
+        where: { agencyId, membershipId: membership.id, roleId: person.roleId },
+      }))
+    ) {
+      await prisma.membershipRole.create({
+        data: {
+          agencyId,
+          membershipId: membership.id,
+          roleId: person.roleId,
+          effectiveFrom: new Date('2026-01-01'),
+          reason: 'Payslip release E2E fixture',
+        },
+      });
+    }
+    memberships.set(person.email, membership.id);
+  }
+  const approverId = memberships.get(payslipFixture.approver.email)!;
+
+  // Dated before the Work Queue fixtures' Documents, though no picker there lists these.
+  const generatedAt = new Date('2025-12-01T02:00:00Z');
+  await prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+    await transaction.payrollPeriod.create({
+      data: {
+        id: payslipFixture.periodId,
+        agencyId,
+        code: 'E2E-PAYSLIP-2849-CLOTHING',
+        runType: 'SPECIAL',
+        periodFrom: new Date('2849-01-01'),
+        periodTo: new Date('2849-12-31'),
+        cutoffAt: new Date('2849-01-01T00:00:00+08:00'),
+        paymentDate: new Date('2849-06-15'),
+        status: 'FINALIZED',
+        calculationVersion: 1,
+        rowVersion: 8,
+        finalizedAt: generatedAt,
+        finalizedByMembershipId: approverId,
+        components: { create: { payComponentId: clothing.id } },
+      },
+    });
+    await transaction.payrollPeriodActor.create({
+      data: {
+        agencyId,
+        payrollPeriodId: payslipFixture.periodId,
+        membershipId: approverId,
+        payrollFunction: 'APPROVAL',
+      },
+    });
+    for (const reader of payslipFixture.readers) {
+      await transaction.employee.create({
+        data: {
+          id: reader.employeeId,
+          agencyId,
+          employeeNumber: reader.employeeNumber,
+          legalName: reader.name,
+          birthDate: new Date('1990-01-01'),
+          sex: 'FEMALE',
+          civilStatus: 'SINGLE',
+          contactEmail: reader.email,
+          serviceStatus: 'ACTIVE',
+          firstGovernmentServiceDate: new Date('2020-01-01'),
+          agencyServiceStartDate: new Date('2020-01-01'),
+          createdByMembershipId: approverId,
+          updatedByMembershipId: approverId,
+        },
+      });
+      await transaction.agencyMembership.update({
+        where: { id: memberships.get(reader.email)! },
+        data: { employeeId: reader.employeeId },
+      });
+      await transaction.document.create({
+        data: {
+          id: reader.documentId,
+          agencyId,
+          documentType: 'PAYSLIP',
+          classification: 'CONFIDENTIAL',
+          status: 'APPROVED',
+          createdByMembershipId: approverId,
+          createdAt: generatedAt,
+        },
+      });
+      await transaction.documentVersion.create({
+        data: {
+          id: reader.versionId,
+          agencyId,
+          documentId: reader.documentId,
+          versionNo: 1,
+          storageKey: `e2e/E2E-PAYSLIP-2849-CLOTHING-${reader.employeeNumber}.pdf`,
+          contentHash: createHash('sha256').update(reader.payslipId).digest('hex'),
+          mimeType: 'application/pdf',
+          sizeBytes: 1,
+          createdByMembershipId: approverId,
+          issuedAt: generatedAt,
+          createdAt: generatedAt,
+        },
+      });
+      await transaction.document.update({
+        where: { id: reader.documentId },
+        data: { currentVersionId: reader.versionId },
+      });
+      await transaction.payrollEmployee.create({
+        data: {
+          id: reader.resultId,
+          agencyId,
+          payrollPeriodId: payslipFixture.periodId,
+          calculationVersion: 1,
+          employeeId: reader.employeeId,
+          compensationBasisSnapshot: { status: 'INDETERMINATE', reason: 'MISSING_PAY_BASIS' },
+          status: 'FINALIZED',
+          calculationHash: createHash('sha256')
+            .update(`e2e-payslip-release:${payslipFixture.periodId}:${reader.employeeId}`)
+            .digest('hex'),
+        },
+      });
+      await transaction.payslip.create({
+        data: {
+          id: reader.payslipId,
+          agencyId,
+          payrollEmployeeId: reader.resultId,
+          documentId: reader.documentId,
+          status: 'READY',
+        },
+      });
+    }
+  });
+}
+
+/**
+ * Two Finalized special periods in their own Agency for the Payment Export journey
+ * (payment-export.spec.ts), written as finalization leaves them, under
+ * `session_replication_role = 'replica'`. One result pays a 1,000.00 clothing allowance to a
+ * verified account sealed with this run's `DATA_ENCRYPTION_KEY`; the other has no account, so the
+ * API blocks its export. Each run clears the exports, outcomes, and corrected accounts the spec
+ * leaves. The amount is a fixture and establishes no rule.
+ */
+async function seedPaymentExportFixture(): Promise<void> {
+  const fixture = paymentExportFixture;
+  const agencyId = fixture.agencyId;
+  const role = (code: string) =>
+    prisma.role.findFirstOrThrow({ where: { agencyId: null, code, status: 'ACTIVE' } });
+  const [cashierRole, preparerRole, approverRole, clothing] = await Promise.all([
+    role('cashier'),
+    role('payroll_preparer'),
+    role('payroll_approver'),
+    prisma.payComponent.findUniqueOrThrow({
+      where: { code: 'CLOTHING_ALLOWANCE' },
+      select: { id: true },
+    }),
+  ]);
+
+  await prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+    await transaction.agency.upsert({
+      where: { id: agencyId },
+      update: { status: 'ACTIVE' },
+      create: {
+        id: agencyId,
+        code: 'E2E-PAYMENT-EXPORT',
+        name: 'Payment Export Journey Agency',
+        acronym: 'PEX',
+        agencyType: 'NGA',
+        status: 'ACTIVE',
+      },
+    });
+    const where = { agencyId };
+    await transaction.auditEvent.deleteMany({ where });
+    await transaction.outboxEvent.deleteMany({ where });
+    await transaction.disbursementOutcome.deleteMany({ where });
+    await transaction.paymentInstruction.deleteMany({ where });
+    await transaction.paymentExport.deleteMany({ where });
+    await transaction.payrollBankAccount.deleteMany({ where });
+    await transaction.payrollLine.deleteMany({ where });
+    await transaction.payrollEmployee.deleteMany({ where });
+    await transaction.payrollPeriodActor.deleteMany({ where });
+    await transaction.payrollPeriodComponent.deleteMany({ where });
+    await transaction.payrollPeriod.deleteMany({ where });
+    // Each run assigns the fixture's roles afresh.
+    await transaction.membershipRole.deleteMany({ where });
+    await transaction.rolePermission.deleteMany({ where: { role: { agencyId } } });
+    await transaction.role.deleteMany({ where });
+    await transaction.agencyMembership.updateMany({ where, data: { employeeId: null } });
+    await transaction.employee.deleteMany({ where });
+  });
+
+  const people = [
+    { ...fixture.cashier, roleIds: [cashierRole.id] },
+    { ...fixture.preparer, roleIds: [preparerRole.id] },
+    { ...fixture.approver, roleIds: [approverRole.id] },
+  ];
+  const memberships = new Map<string, string>();
+  for (const person of people) {
+    const user = await prisma.user.upsert({
+      where: { emailNormalized: person.email },
+      update: {
+        displayName: person.name,
+        globalStatus: 'ACTIVE',
+        lockedAt: null,
+        lockedByAgencyId: null,
+      },
+      create: {
+        emailNormalized: person.email,
+        displayName: person.name,
+        globalStatus: 'ACTIVE',
+        emailVerifiedAt: new Date(),
+      },
+    });
+    await prisma.agencyMembership.updateMany({
+      where: { userId: user.id, agencyId: { not: agencyId }, status: { not: 'DEACTIVATED' } },
+      data: { status: 'DEACTIVATED', deactivatedAt: new Date(), employeeId: null },
+    });
+    const membership =
+      (await prisma.agencyMembership.findFirst({
+        where: { agencyId, userId: user.id, status: 'ACTIVE' },
+      })) ??
+      (await prisma.agencyMembership.create({
+        data: { agencyId, userId: user.id, status: 'ACTIVE', activatedAt: new Date() },
+      }));
+    for (const roleId of person.roleIds) {
+      if (
+        !(await prisma.membershipRole.findFirst({
+          where: { agencyId, membershipId: membership.id, roleId },
+        }))
+      ) {
+        await prisma.membershipRole.create({
+          data: {
+            agencyId,
+            membershipId: membership.id,
+            roleId,
+            effectiveFrom: new Date('2026-01-01'),
+            reason: 'Payment Export E2E fixture',
+          },
+        });
+      }
+    }
+    memberships.set(person.email, membership.id);
+  }
+  const approverId = memberships.get(fixture.approver.email)!;
+  const preparerId = memberships.get(fixture.preparer.email)!;
+  const dataEncryptionKey = parseProtectedValueKey(config.DATA_ENCRYPTION_KEY);
+
+  const finalizedAt = new Date('2025-12-01T02:00:00Z');
+  await prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+    for (const period of fixture.periods) {
+      const { employee } = period;
+      await transaction.payrollPeriod.create({
+        data: {
+          id: period.id,
+          agencyId,
+          code: period.code,
+          runType: 'SPECIAL',
+          periodFrom: new Date('2848-01-01'),
+          periodTo: new Date('2848-12-31'),
+          cutoffAt: new Date('2848-01-01T00:00:00+08:00'),
+          paymentDate: new Date('2848-06-15'),
+          status: 'FINALIZED',
+          calculationVersion: 1,
+          rowVersion: 8,
+          finalizedAt,
+          finalizedByMembershipId: approverId,
+          components: { create: { payComponentId: clothing.id } },
+        },
+      });
+      await transaction.payrollPeriodActor.create({
+        data: {
+          agencyId,
+          payrollPeriodId: period.id,
+          membershipId: approverId,
+          payrollFunction: 'APPROVAL',
+        },
+      });
+      await transaction.employee.create({
+        data: {
+          id: employee.id,
+          agencyId,
+          employeeNumber: employee.number,
+          legalName: employee.name,
+          birthDate: new Date('1990-01-01'),
+          sex: 'FEMALE',
+          civilStatus: 'SINGLE',
+          contactEmail: `${employee.number.toLowerCase()}@example.test`,
+          serviceStatus: 'ACTIVE',
+          firstGovernmentServiceDate: new Date('2020-01-01'),
+          agencyServiceStartDate: new Date('2020-01-01'),
+          createdByMembershipId: approverId,
+          updatedByMembershipId: approverId,
+        },
+      });
+      await transaction.payrollEmployee.create({
+        data: {
+          id: employee.resultId,
+          agencyId,
+          payrollPeriodId: period.id,
+          calculationVersion: 1,
+          employeeId: employee.id,
+          compensationBasisSnapshot: {},
+          status: 'FINALIZED',
+          grossAmount: '1000.00',
+          totalDeductions: '0',
+          netAmount: '1000.00',
+          calculationHash: createHash('sha256')
+            .update(`e2e-payment-export:${period.id}:${employee.id}`)
+            .digest('hex'),
+        },
+      });
+      await transaction.payrollLine.create({
+        data: {
+          agencyId,
+          payrollEmployeeId: employee.resultId,
+          payComponentId: clothing.id,
+          lineType: 'EARNING',
+          amount: '1000.00',
+          sourceSnapshot: { fixture: 'Payment Export E2E; establishes no rule' },
+        },
+      });
+      if (!period.account) continue;
+      const sealed = encryptProtectedValue(period.account.number, dataEncryptionKey, {
+        metadata: JSON.stringify({
+          purpose: 'PAYROLL_BANK_ACCOUNT',
+          employeeId: employee.id,
+          bankCode: 'LBP',
+        }),
+      });
+      await transaction.payrollBankAccount.create({
+        data: {
+          id: period.account.id,
+          agencyId,
+          employeeId: employee.id,
+          bankCode: 'LBP',
+          accountName: employee.name,
+          encryptedAccountNumber: new Uint8Array(sealed.envelope),
+          maskedAccountNumber: sealed.maskedValue,
+          verificationState: 'VERIFIED',
+          verifiedAt: new Date('2026-01-01T00:00:00Z'),
+          status: 'ACTIVE',
+          effectiveFrom: new Date('2026-01-01'),
+          reason: 'Payment Export E2E fixture',
+          createdByMembershipId: preparerId,
+          updatedByMembershipId: preparerId,
+        },
+      });
+    }
+  });
+}
+
+/**
+ * A Finalized Payroll Period in its own Agency for the legacy register comparison journey, written
+ * as finalization leaves it under `session_replication_role = 'replica'`: a special period paying
+ * the cash clothing allowance with one synthetic line per Employee. Each run clears the Agency's
+ * comparisons, since comparing the same file again returns the stored one.
+ */
+async function seedLegacyRegisterComparisonFixture(): Promise<void> {
+  const { agencyId, periodId, preparer } = legacyRegisterFixture;
+  const [preparerRole, clothing] = await Promise.all([
+    prisma.role.findFirstOrThrow({
+      where: { agencyId: null, code: 'payroll_preparer', status: 'ACTIVE' },
+    }),
+    prisma.payComponent.findUniqueOrThrow({
+      where: { code: 'CLOTHING_ALLOWANCE' },
+      select: { id: true },
+    }),
+  ]);
+
+  await prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+    await transaction.agency.upsert({
+      where: { id: agencyId },
+      update: { status: 'ACTIVE' },
+      create: {
+        id: agencyId,
+        code: 'E2E-LEGACY-REGISTER',
+        name: 'Legacy Register Comparison Journey Agency',
+        acronym: 'LRC',
+        agencyType: 'NGA',
+        status: 'ACTIVE',
+      },
+    });
+    const where = { agencyId };
+    await transaction.legacyRegisterDifference.deleteMany({ where });
+    await transaction.legacyRegisterComparison.deleteMany({ where });
+    await transaction.auditEvent.deleteMany({ where });
+    await transaction.payrollLine.deleteMany({ where });
+    await transaction.payrollEmployee.deleteMany({ where });
+    await transaction.payrollPeriodComponent.deleteMany({ where });
+    await transaction.payrollPeriod.deleteMany({ where });
+    await transaction.employee.deleteMany({ where });
+  });
+
+  const user = await prisma.user.upsert({
+    where: { emailNormalized: preparer.email },
+    update: {
+      displayName: preparer.name,
+      globalStatus: 'ACTIVE',
+      lockedAt: null,
+      lockedByAgencyId: null,
+    },
+    create: {
+      emailNormalized: preparer.email,
+      displayName: preparer.name,
+      globalStatus: 'ACTIVE',
+      emailVerifiedAt: new Date(),
+    },
+  });
+  const membership =
+    (await prisma.agencyMembership.findFirst({
+      where: { agencyId, userId: user.id, status: 'ACTIVE' },
+    })) ??
+    (await prisma.agencyMembership.create({
+      data: { agencyId, userId: user.id, status: 'ACTIVE', activatedAt: new Date() },
+    }));
+  if (
+    !(await prisma.membershipRole.findFirst({
+      where: { agencyId, membershipId: membership.id, roleId: preparerRole.id },
+    }))
+  ) {
+    await prisma.membershipRole.create({
+      data: {
+        agencyId,
+        membershipId: membership.id,
+        roleId: preparerRole.id,
+        effectiveFrom: new Date('2026-01-01'),
+        reason: 'Legacy register comparison E2E fixture',
+      },
+    });
+  }
+
+  await prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe("SET LOCAL session_replication_role = 'replica'");
+    await transaction.payrollPeriod.create({
+      data: {
+        id: periodId,
+        agencyId,
+        code: 'E2E-LEGACY-2848-CLOTHING',
+        runType: 'SPECIAL',
+        periodFrom: new Date('2848-01-01'),
+        periodTo: new Date('2848-12-31'),
+        cutoffAt: new Date('2848-01-01T00:00:00+08:00'),
+        paymentDate: new Date('2848-06-15'),
+        status: 'FINALIZED',
+        calculationVersion: 1,
+        rowVersion: 8,
+        finalizedAt: new Date('2025-12-01T02:00:00Z'),
+        components: { create: { payComponentId: clothing.id } },
+      },
+    });
+    for (const employee of legacyRegisterFixture.employees) {
+      await transaction.employee.create({
+        data: {
+          id: employee.id,
+          agencyId,
+          employeeNumber: employee.number,
+          legalName: employee.name,
+          birthDate: new Date('1990-01-01'),
+          sex: 'FEMALE',
+          civilStatus: 'SINGLE',
+          contactEmail: `${employee.number.toLowerCase()}@example.test`,
+          serviceStatus: 'ACTIVE',
+          firstGovernmentServiceDate: new Date('2020-01-01'),
+          agencyServiceStartDate: new Date('2020-01-01'),
+          createdByMembershipId: membership.id,
+          updatedByMembershipId: membership.id,
+        },
+      });
+      const result = await transaction.payrollEmployee.create({
+        data: {
+          agencyId,
+          payrollPeriodId: periodId,
+          calculationVersion: 1,
+          employeeId: employee.id,
+          compensationBasisSnapshot: {},
+          status: 'FINALIZED',
+          grossAmount: legacyRegisterFixture.amount,
+          netAmount: legacyRegisterFixture.amount,
+          calculationHash: createHash('sha256')
+            .update(`e2e-legacy-register:${periodId}:${employee.id}`)
+            .digest('hex'),
+        },
+      });
+      await transaction.payrollLine.create({
+        data: {
+          agencyId,
+          payrollEmployeeId: result.id,
+          payComponentId: clothing.id,
+          lineType: 'EARNING',
+          amount: legacyRegisterFixture.amount,
+          sourceSnapshot: { fixture: 'Synthetic E2E amount, not a rate' },
+        },
+      });
+    }
+  });
+}
+
+/**
+ * Synthetic National Payroll Rule Versions for the Payroll workspace E2E
+ * (payroll-compensation.spec.ts). They are not issuances and their amounts are not rates: their
+ * names say so. They are in effect only in 2850, clear of any real schedule and of the API tests'
+ * dates: after the 2800-2803 Payroll Periods, whose refusals name the latest schedule that ended
+ * before them, and before the open-ended versions the rule version tests load from 2904. A loaded
+ * version is immutable, so a run that finds the codes keeps them. Schedule B supersedes A from
+ * 1 July, so the E2E Employee's compensation basis crosses a schedule change in that month.
+ */
+async function seedSyntheticRuleVersions(): Promise<void> {
+  const common = {
+    issuingAuthority: 'LingkodHR E2E fixture, not an authority',
+    issuanceReference: 'Synthetic E2E fixture, not an issuance',
+    sourceUrl: 'https://example.test/synthetic-payroll-rule-version',
+    verifiedOn: new Date('2026-11-15'),
+    verifiedBy: 'LingkodHR E2E fixture',
+    effectiveTo: new Date('2850-12-31'),
+  };
+  const schedule = async (
+    code: string,
+    effectiveFrom: string,
+    supersedesRuleVersionId: string | null,
+    rates: [number, number, string][],
+  ) =>
+    prisma.$transaction(async (transaction) => {
+      const existing = await transaction.nationalPayrollRuleVersion.findUnique({
+        where: { code },
+        select: { id: true },
+      });
+      if (existing) return existing.id;
+      // The rates go in with their version: a loaded schedule accepts no later rate.
+      const version = await transaction.nationalPayrollRuleVersion.create({
+        data: {
+          ...common,
+          ruleKind: 'SALARY_SCHEDULE',
+          code,
+          name: `Synthetic E2E salary schedule ${code.slice(-1)}, not real rates`,
+          effectiveFrom: new Date(effectiveFrom),
+          supersedesRuleVersionId,
+        },
+        select: { id: true },
+      });
+      await transaction.salaryGradeRate.createMany({
+        data: rates.map(([salaryGrade, salaryStep, monthlyRate]) => ({
+          ruleVersionId: version.id,
+          salaryGrade,
+          salaryStep,
+          monthlyRate,
+        })),
+      });
+      return version.id;
+    });
+  const first = await schedule('E2E-SYNTHETIC-SCHEDULE-2850-A', '2850-01-01', null, [
+    [11, 1, '1100.0000'],
+    [24, 1, '2400.0000'],
+    [24, 2, '2410.0000'],
+  ]);
+  await schedule('E2E-SYNTHETIC-SCHEDULE-2850-B', '2850-07-01', first, [
+    [11, 1, '1150.0000'],
+    [24, 1, '2450.0000'],
+    [24, 2, '2410.0000'],
+  ]);
+  const deductions = 'E2E-SYNTHETIC-DEDUCTIONS-2850';
+  if (!(await prisma.nationalPayrollRuleVersion.findUnique({ where: { code: deductions } }))) {
+    await prisma.nationalPayrollRuleVersion.create({
+      data: {
+        ...common,
+        ruleKind: 'AUTHORIZED_DEDUCTIONS',
+        code: deductions,
+        name: 'Synthetic E2E authorized deductions, not a GAA provision',
+        effectiveFrom: new Date('2850-01-01'),
+        parameters: {
+          allowedPayeeCategories: ['GSIS', 'HDMF'],
+          priorityPayeeCategories: ['GSIS', 'HDMF'],
+          monthlyNetTakeHomeFloor: '5000.00',
+        },
+      },
+    });
+  }
 }
 
 /**

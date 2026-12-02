@@ -2,6 +2,8 @@
 
 import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { dateLabel, hoursLabel } from '../lib/overtime-format';
+import { payrollRefusalMessage, postedInputDisplay } from '../lib/payroll-handoff';
+import type { PayrollInputStatus } from '../lib/payroll-inputs';
 import { StateSurface } from './state-surface';
 import { Button } from './ui/button';
 import { Field, inputClass } from './ui/field';
@@ -22,6 +24,13 @@ export interface OvertimeServiceRecord {
   certifiedMinutes: number | null;
   declineReason: string | null;
   status: OvertimeServiceStatus;
+  /** The authority's compensation method, fixed at its approval. */
+  compensationMethod: 'COC' | 'OVERTIME_PAY';
+  /**
+   * The Payroll Input certification under an overtime-pay authority sent, with the status Payroll
+   * reports for it now; null for any other record.
+   */
+  payrollInput: { id: string; status: PayrollInputStatus } | null;
   /**
    * Set on a RENDERED record that can't be submitted yet, with the refusal submission would give:
    * no locked Attendance on its Work Date, or a locked Attendance Day that is ambiguous or
@@ -66,7 +75,9 @@ function valueOf(event: { currentTarget: EventTarget }): string {
 }
 
 function messageOf(failure: unknown, fallback: string): string {
-  return failure instanceof Error ? failure.message : fallback;
+  if (!(failure instanceof Error)) return fallback;
+  const code = (failure as { code?: unknown }).code;
+  return payrollRefusalMessage(typeof code === 'string' ? code : null, failure.message);
 }
 
 /**
@@ -378,6 +389,9 @@ function ServiceRow({
       <RowHeader>{date}</RowHeader>
       <Td>
         <StatusTag tone={display.tone}>{display.label}</StatusTag>
+        {record.status === 'CERTIFIED' && record.compensationMethod === 'OVERTIME_PAY' ? (
+          <PayrollStatus payrollInput={record.payrollInput} />
+        ) : null}
       </Td>
       <Td>{hoursLabel(record.claimedHours)}</Td>
       <Td>
@@ -434,6 +448,20 @@ function ServiceRow({
         </div>
       </Td>
     </Tr>
+  );
+}
+
+/** Where a certified overtime-pay record's Payroll Input stands, as Payroll reports it now. */
+function PayrollStatus({ payrollInput }: { payrollInput: OvertimeServiceRecord['payrollInput'] }) {
+  const payroll = postedInputDisplay(payrollInput);
+  return (
+    <span className="mt-1 grid gap-0.5 text-caption text-ink-muted">
+      <span className="flex flex-wrap items-center gap-1.5">
+        Payroll <StatusTag tone={payroll.tone}>{payroll.label}</StatusTag>
+      </span>
+      {payrollInput ? <span>Payroll Input {payrollInput.id}</span> : null}
+      <span>{payroll.detail}</span>
+    </span>
   );
 }
 

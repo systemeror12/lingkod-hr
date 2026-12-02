@@ -11,6 +11,7 @@ export const lifecycleStages = [
   'Time & attendance',
   'Leave',
   'Overtime',
+  'Payroll',
   'Oversight',
 ] as const;
 
@@ -239,6 +240,83 @@ const destinations: readonly (Destination & {
     label: 'CTO Requests',
     stage: 'Overtime',
     permission: 'overtime.coc.read',
+  },
+  {
+    href: '/payslips',
+    label: 'Employee Payslips',
+    stage: 'Payroll',
+    permission: 'payroll.periods.read',
+  },
+  {
+    // Payroll Adjustments and voids of finalized payrolls (#651), beside Employee Payslips.
+    href: '/payroll-corrections',
+    label: 'Payroll Corrections',
+    stage: 'Payroll',
+    permission: 'payroll.periods.read',
+  },
+  {
+    // One Finalized period's outputs (#327); the Payment Export is the first of them.
+    href: '/payroll-reports',
+    label: 'Reports',
+    stage: 'Payroll',
+    visible: (session) =>
+      hasPermission(session, 'payroll.periods.read') &&
+      hasPermission(session, 'payroll.payment_exports.generate'),
+  },
+  {
+    href: '/my-payslips',
+    label: 'My Payslips',
+    stage: 'Payroll',
+    visible: (session) =>
+      session.permissions.some(
+        ({ code, scopePolicy }) => code === 'payroll.payslips.read' && scopePolicy === 'OWN',
+      ),
+  },
+  {
+    href: '/payroll-inputs',
+    label: 'Payroll Inputs',
+    stage: 'Payroll',
+    permission: 'payroll.inputs.read',
+  },
+  {
+    href: '/authorized-payroll-component-inputs',
+    label: 'Authorized Component Inputs',
+    stage: 'Payroll',
+    permission: 'payroll.inputs.read',
+  },
+  {
+    href: '/deduction-obligations',
+    label: 'Deduction Obligations',
+    stage: 'Payroll',
+    permission: 'payroll.deductions.manage',
+  },
+  {
+    href: '/compensation',
+    label: 'Compensation',
+    stage: 'Payroll',
+    permission: 'payroll.compensation.read',
+  },
+  {
+    href: '/payroll-applicability',
+    label: 'Payroll Applicability',
+    stage: 'Payroll',
+    visible: (session) =>
+      hasPermission(session, 'payroll.compensation.read') ||
+      hasPermission(session, 'payroll.compensation.manage'),
+  },
+  {
+    href: '/legacy-register-comparisons',
+    label: 'Legacy Register Comparisons',
+    stage: 'Payroll',
+    permission: 'payroll.legacy_registers.compare',
+    // The page names each comparison's Payroll Period from the periods list.
+    visible: (session) => hasPermission(session, 'payroll.periods.read'),
+  },
+  {
+    href: '/salary-rules',
+    label: 'Salary Rules',
+    stage: 'Payroll',
+    permission: 'payroll.compensation.read',
   },
   {
     href: '/users-access',

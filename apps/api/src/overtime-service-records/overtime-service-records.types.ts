@@ -1,3 +1,6 @@
+import type { CompensationMethod } from '../overtime-authorities/overtime-authorities.types';
+import type { PayrollInputStatus } from '../payroll-inputs/payroll-inputs.schemas';
+
 export const OVERTIME_SERVICE_STATUSES = [
   'RENDERED',
   'FOR_CERTIFICATION',
@@ -36,6 +39,8 @@ export interface OvertimeServiceRecordSummary {
   overtimeAuthorityId: string;
   overtimeAuthorityEmployeeId: string;
   authorityNo: string;
+  /** The authority's compensation method, fixed at its approval. */
+  compensationMethod: CompensationMethod;
   employeeId: string;
   employeeNumber: string;
   employeeName: string;
@@ -54,6 +59,11 @@ export interface OvertimeServiceRecordSummary {
   certifiedByMembershipId: string | null;
   certifiedAt: string | null;
   createdAt: string;
+  /**
+   * The Payroll Input a certification under an `OVERTIME_PAY` authority sent,
+   * with the status Payroll reports for it now; null for any other record.
+   */
+  payrollInput: { id: string; status: PayrollInputStatus } | null;
 }
 
 export class OvertimeServiceRecordError extends Error {

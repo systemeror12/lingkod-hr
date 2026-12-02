@@ -119,10 +119,63 @@ it('orders every stage along the personnel lifecycle', () => {
     'attendance.events.read',
     'leave.types.read',
     'overtime.authorities.read',
+    'payroll.inputs.read',
   ]);
 
   const { groups } = navigationGroups(authorizedDestinations(administrator));
 
   expect(groups.map(({ stage }) => stage)).toEqual(lifecycleStages);
   expect(groups.at(-1)!.destinations.map(({ href }) => href)).toEqual(['/users-access']);
+});
+
+it('shows Payroll compensation pages to readers, and Applicability to its managers too', () => {
+  const hrefs = (permissions: readonly string[]) =>
+    authorizedDestinations(session('payroll_preparer', permissions))
+      .filter(({ stage }) => stage === 'Payroll')
+      .map(({ href }) => href);
+
+  expect(hrefs(['payroll.compensation.read'])).toEqual([
+    '/compensation',
+    '/payroll-applicability',
+    '/salary-rules',
+  ]);
+  expect(hrefs(['payroll.compensation.manage'])).toEqual(['/payroll-applicability']);
+  expect(hrefs([])).toEqual([]);
+});
+
+it('shows Employee Payslips and Payroll Corrections to readers of Payroll Periods', () => {
+  const payroll = (permissions: readonly string[]) =>
+    authorizedDestinations(session('payroll_preparer', permissions))
+      .filter(({ stage }) => stage === 'Payroll')
+      .map(({ href }) => href);
+
+  expect(payroll(['payroll.periods.read'])).toEqual(['/payslips', '/payroll-corrections']);
+  expect(payroll(['payroll.periods.create'])).toEqual([]);
+});
+
+it('shows My Payslips to an Employee who reads their own payslips', () => {
+  const employee: ActiveSession = {
+    ...session('employee', []),
+    permissions: [{ code: 'payroll.payslips.read', scopePolicy: 'OWN' }],
+  };
+  expect(
+    authorizedDestinations(employee)
+      .filter(({ stage }) => stage === 'Payroll')
+      .map(({ href }) => href),
+  ).toEqual(['/my-payslips']);
+  expect(
+    authorizedDestinations(session('payroll_approver', ['payroll.payslips.release'])).some(
+      ({ href }) => href === '/my-payslips',
+    ),
+  ).toBe(false);
+});
+
+it('shows Deduction Obligations to deductions managers only', () => {
+  const payroll = (permissions: readonly string[]) =>
+    authorizedDestinations(session('payroll_preparer', permissions))
+      .filter(({ stage }) => stage === 'Payroll')
+      .map(({ href }) => href);
+
+  expect(payroll(['payroll.deductions.manage'])).toEqual(['/deduction-obligations']);
+  expect(payroll(['payroll.periods.read'])).not.toContain('/deduction-obligations');
 });

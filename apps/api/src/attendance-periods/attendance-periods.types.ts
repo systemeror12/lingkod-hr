@@ -22,6 +22,7 @@ export const ATTENDANCE_PAYROLL_FACT_TYPES = [
   'TARDINESS',
   'UNDERTIME',
   'ABSENCE',
+  'NIGHT_DUTY',
 ] as const;
 export type AttendancePayrollFactType = (typeof ATTENDANCE_PAYROLL_FACT_TYPES)[number];
 
@@ -98,8 +99,8 @@ export interface AttendancePeriodReconciliation {
     factMinutes: number;
     factTypeMinutes: Record<AttendancePayrollFactType, number>;
     expectedMinutes: number;
+    /** Worked minutes outside expected duty, night ones included; never published. */
     excludedOutsideScheduleMinutes: number;
-    excludedStatutoryNightWindowMinutes: number;
   };
 }
 
@@ -165,6 +166,85 @@ export interface AttendancePayrollFactSummary {
 export interface AttendancePayrollPublicationDetail {
   publication: AttendancePayrollPublicationSummary;
   facts: AttendancePayrollFactSummary[];
+}
+
+/**
+ * One TARDINESS or UNDERTIME fact as Leave reads it to charge vacation leave
+ * (ADR 0012), with the duty its Work Date expected and the schedule it ran on.
+ */
+export interface AttendanceDeficitFact {
+  id: string;
+  employeeId: string;
+  workDate: string;
+  factType: 'TARDINESS' | 'UNDERTIME';
+  holidayClassification: string | null;
+  stableSourceKey: string;
+  correctedMinutes: number;
+  priorMinutes: number | null;
+  /** The source Attendance Day's expected duty minutes. */
+  expectedMinutes: number;
+  /** `REGULAR`, `FLEXIBLE`, `SHIFT`, or `COMPRESSED`; null on an unscheduled Day. */
+  scheduleType: string | null;
+  /** `FIXED`, `FLEXIBLE`, or `REST`; null when the Day names no Day Rule. */
+  dayRuleType: string | null;
+  /** Earlier publications' facts with the same stable key, oldest first. */
+  earlierFactIds: string[];
+  /** Whether a later publication carries a fact with the same stable key. */
+  supersededByLaterFact: boolean;
+}
+
+export interface AttendanceDeficitFactsRead {
+  publicationId: string;
+  publicationType: AttendancePayrollPublicationType;
+  facts: AttendanceDeficitFact[];
+}
+
+/** One ABSENCE fact as Payroll reads it by cutoff (ADR 0014). */
+export interface AttendanceAbsenceFact {
+  id: string;
+  publicationId: string;
+  publicationType: AttendancePayrollPublicationType;
+  employeeId: string;
+  workDate: string;
+  correctedMinutes: number;
+  /** The effective earlier value on an adjustment publication; null on an original. */
+  priorMinutes: number | null;
+  /** The source Attendance Day's expected duty minutes. */
+  expectedMinutes: number;
+}
+
+/**
+ * One NIGHT_DUTY fact as Payroll reads it by cutoff (ADR 0014): worked
+ * expected-duty minutes of its Work Date in the 18:00-06:00 window of RA No.
+ * 11701, overtime excluded (#328 decision 8).
+ */
+export type AttendanceNightDutyFact = Omit<AttendanceAbsenceFact, 'expectedMinutes'>;
+
+/**
+ * What Payroll reads from Attendance at a cutoff: every publication published
+ * at or before it, and their ABSENCE and NIGHT_DUTY facts.
+ */
+export interface AttendancePayrollFactsByCutoff {
+  publicationIds: string[];
+  absenceFacts: AttendanceAbsenceFact[];
+  nightDutyFacts: AttendanceNightDutyFact[];
+}
+
+/** One Employee's current minutes on one Work Date, by fact type. */
+export interface AttendanceWorkDate {
+  employeeId: string;
+  workDate: string;
+  minutes: Partial<Record<AttendancePayrollFactType, number>>;
+}
+
+/**
+ * What Payroll reads of a date range at a cutoff: the dates that published
+ * Attendance Periods cover, and each Employee's current minutes on them,
+ * where a later publication's value for a fact replaces an earlier one.
+ */
+export interface AttendanceWorkDatesByCutoff {
+  coveredDates: { from: string; to: string }[];
+  workDates: AttendanceWorkDate[];
 }
 
 export interface AttendancePeriodLockResult {

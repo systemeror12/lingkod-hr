@@ -149,7 +149,27 @@ run removes its factor and Recovery Codes again. For Factor Reset,
 `factor.reset.candidate@example.test` is an HRMO Administrator whose factor
 the officer can reset; each seed run restores the candidate's factor. For
 Global User Lock, the officer can lock and unlock
-`user.lock.candidate@example.test`; each seed run unlocks the candidate. The seed
+`user.lock.candidate@example.test`; each seed run unlocks the candidate. For
+payroll review, Payroll Period `E2E-REVIEW-2850-CLOTHING` waits For review, and
+one User holds each review function: `payroll.certifier@example.test` (HR
+Certifier), `payroll.budget@example.test` (Budget Officer),
+`payroll.accounting@example.test` (Accounting Reviewer), and
+`payroll.approver@example.test` (Payroll Approver). For payroll corrections,
+the same Users act on Finalized periods `E2E-CORRECTION-2850-CLOTHING`, whose
+Payroll Adjustment waits Open on a Leave source correction, and
+`E2E-CORRECTION-2851-02`, which the approver asks to void;
+`payroll.void.approver@example.test` (Payroll Approver) approves the void.
+For payslip release,
+the Agency `E2E-PAYSLIPS` holds Payroll Period `E2E-PAYSLIP-2849-CLOTHING`,
+Finalized with two Ready payslips. `payslip.approver@example.test` (Payroll
+Approver) releases and withholds them, and `payslip.employee@example.test` and
+`payslip.other@example.test` each read their own once released.
+For the Payment Export, the Agency `E2E-PAYMENT-EXPORT` holds two Finalized
+periods, one of them blocked: `payment.cashier@example.test` (Cashier)
+generates exports and records Disbursement Outcomes, and
+`payment.preparer@example.test` (Payroll Preparer) corrects a rejected
+destination. For legacy register comparison, `legacy.preparer@example.test`
+(Payroll Preparer) compares registers against `E2E-LEGACY-2848-CLOTHING`. The seed
 refuses to run in production.
 
 To sign in locally:

@@ -3,8 +3,7 @@
  *
  * Leave supplies authority-bound quantities and provenance only. Payroll owns
  * salary resolution, the fixed calculation, rounding, and the immutable
- * Monetization Earning Input. The production binding must fail closed until
- * the Payroll module owns this contract.
+ * Monetization Earning Input in its inbox (`PayrollInboxMonetizationAdapter`).
  */
 export interface MonetizationPortActor {
   agencyId: string;
@@ -60,6 +59,7 @@ export interface MonetizationAdjustmentRequest {
   agencyId: string;
   employeeId: string;
   adjustmentId: string;
+  /** The stable correction key; a retry of the same adjustment sends it again. */
   adjustmentKey: string;
   monetizationPostingId: string;
   originalPayrollInputId: string;
@@ -67,9 +67,28 @@ export interface MonetizationAdjustmentRequest {
   reversedQuantity: string;
   retainedQuantity: string;
   reason: string;
+  /** The posting's valuation provenance, which a retained replacement keeps. */
+  valuationDate: string;
+  calculatorKind: string;
+  factor: string;
 }
 
-export type MonetizationAdjustmentResult = MonetizationPortAccepted | MonetizationPortFailure;
+/**
+ * Payroll's acceptance of a Monetization Adjustment: the original input when
+ * no credits are retained, else the `PENDING` replacement Payroll valued for
+ * the retained credits. The original is `CANCELLED`, or stays `CONSUMED` when
+ * a finalized payroll paid it and its withdrawal waits in a Payroll
+ * Adjustment, which `payrollResult` names (#650).
+ */
+export interface MonetizationAdjustmentAccepted {
+  kind: 'ACCEPTED' | 'ALREADY_ACCEPTED';
+  payrollInputId: string;
+  status: 'CANCELLED' | 'CONSUMED' | 'PENDING';
+  amount: string | null;
+  payrollResult: unknown;
+}
+
+export type MonetizationAdjustmentResult = MonetizationAdjustmentAccepted | MonetizationPortFailure;
 
 export interface PayrollMonetizationPort {
   submitEarningInput(
@@ -85,8 +104,8 @@ export interface PayrollMonetizationPort {
 
 export const PAYROLL_MONETIZATION_PORT = Symbol('PAYROLL_MONETIZATION_PORT');
 
-export function isAccepted(
-  result: MonetizationEarningInputResult | MonetizationAdjustmentResult,
-): result is MonetizationPortAccepted {
+export function isAccepted<
+  Result extends MonetizationEarningInputResult | MonetizationAdjustmentResult,
+>(result: Result): result is Extract<Result, { kind: 'ACCEPTED' | 'ALREADY_ACCEPTED' }> {
   return result.kind === 'ACCEPTED' || result.kind === 'ALREADY_ACCEPTED';
 }

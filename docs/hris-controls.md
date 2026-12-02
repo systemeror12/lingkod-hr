@@ -751,6 +751,46 @@ POSTED
   authoritative effect or none. A failed cancellation effect leaves the
   cancellation approved and the original posting effective. Accepted Attendance
   or Payroll adjustment handoffs retain their own truthful pending status.
+- Posting obtains one Payroll Input for each `LEAVE_WITHOUT_PAY` allocation
+  line, the only kind that needs one (#328), through Payroll's application
+  service inside the posting transaction. Leave sends the day quantity on each
+  Work Date and its provenance, never an amount. A line that is only part of
+  its range's Work Dates, such as the unpaid excess of a charged segment, is
+  refused, because no source says which dates are unpaid. A rejected or
+  retryable Payroll answer rolls back the whole posting and leaves the
+  application `APPROVED` with Payroll's reason. Cancelling a line with a
+  Payroll Input asks Payroll's correction service to withdraw it (#228):
+  Payroll withdraws an unused input or defers a consumed one to a Payroll
+  Adjustment. The Leave workspace shows that correction as pending until
+  Payroll reports it done (#630).
+- An Attendance Deficit Charge is system-created after an Attendance Period
+  Lock or Locked Attendance Adjustment, one per `TARDINESS` or `UNDERTIME`
+  Attendance Payroll Fact and unique by that fact (MC41 section 34, ADR 0012).
+  It converts the fact's minutes through MC41 Table II on a Work Date with 480
+  expected minutes and charges the vacation Leave Account only. `ABSENCE` facts and sick leave are never charged.
+- A charge draws on the posted vacation balance as of the Work Date, or the
+  current posted balance when lower, less active commitments, in Work Date
+  order. The covered part is one negative Leave Ledger Entry effective on the
+  Work Date; the Unpaid Deficit Remainder is one Payroll Input obtained in the
+  same transaction. A rejected or retryable Payroll answer rolls the
+  Employee's charges back for a recorded retry.
+- A charge is immutable and decided once. Later ledger entries never reopen
+  it. Only an adjustment publication replaces it, through an exact reversal of
+  its ledger entry, a linked successor charge, and a linked correcting Payroll
+  Input.
+- A fact converts only on a Work Date with 480 expected minutes. Any other fact
+  stays uncharged with a recorded reason that names its gap: a compressed-workweek
+  day of 600 minutes, a part-time day, a flexible-hours tardiness or undertime
+  fact, or no applicable vacation Leave Policy Version and Leave Account (#654).
+  No conversion is guessed. Leave reports each publication's uncharged facts,
+  and Payroll treats them as a blocking exception for the Employee.
+- A requested day on a compressed or flexible schedule takes its unit from the
+  rule for that schedule. A full day of VL or SL on a four-workday, 10-hour
+  compressed day is 1.25 credit days, and 1 day after the agency reverts to an
+  8-hour day (CSC MC No. 6, s. 2026, Policies section V.B.2.6). A flexible-hours
+  absence is charged in proportion to the hours required for that day (MC41
+  section 30). A day with no stated unit, such as part-time service, fails
+  closed (#654).
 - Commitments do not silently expire. A route interruption blocks progression
   until authorized rerouting creates a new Leave Application Version and
   recertification, unless an authoritative policy provides a different result.
@@ -860,17 +900,17 @@ REJECTED
 CANCELLED
 ```
 
-An approved authority is in effect from the later of its Asia/Manila approval date and its first Work Date, through its last Work Date, and has ended after that. Both are derived from those dates, so no System job changes its status. The Approving Official fixes its compensation method, `COC` or `OVERTIME_PAY`, when approving it, as the agency head decides the manner of compensation for each authority (JC 2, s. 2015 items 3.2, 3.3, 5.3). `OVERTIME_PAY` is refused with a typed blocking reason naming Payroll until #347 adds the Payroll Input, and authority list and detail responses state the same reason. COC uses no funds, so a funding reference is required only for `OVERTIME_PAY`. No source allows service rendered without prior authority to be ratified, so none is.
+An approved authority is in effect from the later of its Asia/Manila approval date and its first Work Date, through its last Work Date, and has ended after that. Both are derived from those dates, so no System job changes its status. The Approving Official fixes its compensation method, `COC` or `OVERTIME_PAY`, when approving it, as the agency head decides the manner of compensation for each authority (JC 2, s. 2015 items 3.2, 3.3, 5.3). COC uses no funds, so a funding reference is required only for `OVERTIME_PAY`, and approving as `OVERTIME_PAY` an authority without one is refused with a typed reason. No source allows service rendered without prior authority to be ratified, so none is.
 
-| Current    | Action                | Next       | Actor                             | Permission                     | Validations                                                                                                         | Side effects                                                              |
-| ---------- | --------------------- | ---------- | --------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| None       | Create authority      | DRAFT      | Supervisor / HR Administrator     | `overtime.authorities.create`  | Purpose, Work Dates, covered Appointed Personnel with authorized hours, proposed method                             | Save draft                                                                |
-| DRAFT      | Submit                | SUBMITTED  | Supervisor / HR Administrator     | `overtime.authorities.submit`  | Required details complete                                                                                           | Start review                                                              |
-| SUBMITTED  | Review                | FOR_REVIEW | HR Administrator / Budget Officer | `overtime.authorities.review`  | Eligibility, necessity; reviewer attests the eligibility facts the system does not hold; funding for `OVERTIME_PAY` | Create review result                                                      |
-| FOR_REVIEW | Approve               | APPROVED   | Approving Official                | `overtime.authorities.approve` | Shared Approval Route; approver is not the preparer or submitter; eligibility rechecked; method is `COC` until #347 | Fix method; store each Employee's eligibility snapshot; authorize service |
-| FOR_REVIEW | Reject                | REJECTED   | Approving Official                | `overtime.authorities.reject`  | Reason required                                                                                                     | Notify requester                                                          |
-| DRAFT      | Cancel                | CANCELLED  | Supervisor / HR Administrator     | `overtime.authorities.cancel`  | Not submitted                                                                                                       | Close                                                                     |
-| APPROVED   | Cancel before service | CANCELLED  | Approving Official                | `overtime.authorities.cancel`  | No Overtime Service Record exists                                                                                   | Stop authority                                                            |
+| Current    | Action                | Next       | Actor                             | Permission                     | Validations                                                                                                                   | Side effects                                                              |
+| ---------- | --------------------- | ---------- | --------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| None       | Create authority      | DRAFT      | Supervisor / HR Administrator     | `overtime.authorities.create`  | Purpose, Work Dates, covered Appointed Personnel with authorized hours, proposed method                                       | Save draft                                                                |
+| DRAFT      | Submit                | SUBMITTED  | Supervisor / HR Administrator     | `overtime.authorities.submit`  | Required details complete                                                                                                     | Start review                                                              |
+| SUBMITTED  | Review                | FOR_REVIEW | HR Administrator / Budget Officer | `overtime.authorities.review`  | Eligibility, necessity; reviewer attests the eligibility facts the system does not hold; funding for `OVERTIME_PAY`           | Create review result                                                      |
+| FOR_REVIEW | Approve               | APPROVED   | Approving Official                | `overtime.authorities.approve` | Shared Approval Route; approver is not the preparer or submitter; eligibility rechecked; funding reference for `OVERTIME_PAY` | Fix method; store each Employee's eligibility snapshot; authorize service |
+| FOR_REVIEW | Reject                | REJECTED   | Approving Official                | `overtime.authorities.reject`  | Reason required                                                                                                               | Notify requester                                                          |
+| DRAFT      | Cancel                | CANCELLED  | Supervisor / HR Administrator     | `overtime.authorities.cancel`  | Not submitted                                                                                                                 | Close                                                                     |
+| APPROVED   | Cancel before service | CANCELLED  | Approving Official                | `overtime.authorities.cancel`  | No Overtime Service Record exists                                                                                             | Stop authority                                                            |
 
 Covered Employees are Appointed Personnel of the Agency. The eligibility snapshot stores, per covered Employee:
 
@@ -896,16 +936,16 @@ Recording creates the record; no expected records are created in advance. Each c
 
 Actual Overtime Hours are read through Attendance's application service from the Attendance Day version in the latest locked Attendance Period Version covering the Work Date: its outside-schedule `WORKED` minutes and its day classification. Hours inside a compressed-workweek day's expected duty are not overtime. A record whose Work Date has no locked Attendance cannot be submitted.
 
-| Current           | Action                | Next              | Actor                                            | Permission                 | Validations                                                                                                                                                                                                                                                                                                                                   | Side effects                                             |
-| ----------------- | --------------------- | ----------------- | ------------------------------------------------ | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| None              | Record service        | RENDERED          | Employee (own) / Supervisor                      | `overtime.service.record`  | Approved authority covers the Employee and Work Date; Work Date is not before the authority's approval date or after today, both in Asia/Manila                                                                                                                                                                                               | Store claimed hours and accomplishment                   |
-| RENDERED          | Submit certification  | FOR_CERTIFICATION | Employee (own) / Supervisor                      | `overtime.service.submit`  | Locked Attendance exists for the Work Date; accomplishment stated                                                                                                                                                                                                                                                                             | Store Actual Overtime Hours and their source day version |
-| FOR_CERTIFICATION | Certify               | CERTIFIED         | Supervisor (Direct Reports) / Approving Official | `overtime.service.certify` | Certifier is not the Employee; Attendance re-read and unchanged since submission; certified hours, net of breaks, do not exceed actual hours, and the Employee's certified hours across the authority do not exceed authorized hours; no official travel on the date; the Work Arrangement on the date requires physically reporting for work | Store Certified Overtime Hours                           |
-| FOR_CERTIFICATION | Decline certification | NOT_CERTIFIED     | Supervisor (Direct Reports) / Approving Official | `overtime.service.reject`  | Reason required                                                                                                                                                                                                                                                                                                                               | Exclude from compensation                                |
+| Current           | Action                | Next              | Actor                                            | Permission                 | Validations                                                                                                                                                                                                                                                                                                                                   | Side effects                                                                                  |
+| ----------------- | --------------------- | ----------------- | ------------------------------------------------ | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| None              | Record service        | RENDERED          | Employee (own) / Supervisor                      | `overtime.service.record`  | Approved authority covers the Employee and Work Date; Work Date is not before the authority's approval date or after today, both in Asia/Manila                                                                                                                                                                                               | Store claimed hours and accomplishment                                                        |
+| RENDERED          | Submit certification  | FOR_CERTIFICATION | Employee (own) / Supervisor                      | `overtime.service.submit`  | Locked Attendance exists for the Work Date; accomplishment stated                                                                                                                                                                                                                                                                             | Store Actual Overtime Hours and their source day version                                      |
+| FOR_CERTIFICATION | Certify               | CERTIFIED         | Supervisor (Direct Reports) / Approving Official | `overtime.service.certify` | Certifier is not the Employee; Attendance re-read and unchanged since submission; certified hours, net of breaks, do not exceed actual hours, and the Employee's certified hours across the authority do not exceed authorized hours; no official travel on the date; the Work Arrangement on the date requires physically reporting for work | Store Certified Overtime Hours; under `OVERTIME_PAY`, send them to Payroll as a Payroll Input |
+| FOR_CERTIFICATION | Decline certification | NOT_CERTIFIED     | Supervisor (Direct Reports) / Approving Official | `overtime.service.reject`  | Reason required                                                                                                                                                                                                                                                                                                                               | Exclude from compensation                                                                     |
 
 Work from home and work from another fixed place earn neither COC nor Overtime Pay (CSC MC No. 6, s. 2022), and no authority was found for crediting overtime from a satellite office. Certification allows `ONSITE` and `FIELD`, refuses `WORK_FROM_HOME` as not requiring physical reporting, refuses `HYBRID` because Attendance cannot show that the Employee physically reported for work on the date, and refuses `OTHER`, which covers both another fixed place and a satellite office, under one code. Allowing `FIELD` and refusing `HYBRID` is a Project Decision (#535), because no source names either type. Attendance that changed after submission cannot be certified; declining the record frees its Work Date for a new one.
 
-A certified record is credited only through a Certificate of COC Earned. Whether it is on a certificate, and what that certificate credited, is derived from the certificate line rather than stored as a service-record status. When a Locked Attendance Adjustment later changes the source day version, the certified record and any COC stay unchanged; the Overtime workspace flags the record as changed since certification, and HR corrects the COC through an adjustment or reversal.
+Under a `COC` authority, a certified record is credited only through a Certificate of COC Earned. Whether it is on a certificate, and what that certificate credited, is derived from the certificate line rather than stored as a service-record status. Under an `OVERTIME_PAY` authority, certification sends the Certified Overtime Hours to Payroll as an `OVERTIME_HOURS` Payroll Input in the same transaction: the certified minutes as its quantity, the day classification, and the record, authority, and source Attendance Day version as provenance, never an amount. The record's id is its source key. If Payroll rejects the input or cannot accept it yet, nothing is certified, and the refusal gives Payroll's code and reason. When a Locked Attendance Adjustment later changes the source day version, the certified record and any COC stay unchanged; the Overtime workspace flags the record as changed since certification, and HR corrects the COC through an adjustment or reversal.
 
 ---
 
@@ -1027,19 +1067,30 @@ FINALIZED
 VOIDED
 ```
 
-| Current     | Action                     | Next        | Actor                                       | Permission                             | Validations                                       | Side effects and audit                     |
-| ----------- | -------------------------- | ----------- | ------------------------------------------- | -------------------------------------- | ------------------------------------------------- | ------------------------------------------ |
-| None        | Create period              | DRAFT       | Payroll Preparer                            | `payroll.periods.create`               | No duplicate profile/period                       | Create period                              |
-| DRAFT       | Start calculation          | CALCULATING | Payroll Preparer                            | `payroll.periods.calculate`            | Rule snapshot; source cutoff complete             | Queue calculation                          |
-| CALCULATING | Complete calculation       | FOR_REVIEW  | System                                      | Internal                               | No technical failure; results stored              | Run validations                            |
-| CALCULATING | Return on failure          | DRAFT       | System / Payroll Preparer                   | `payroll.periods.reopen`               | Failure or blocking setup issue                   | Record failure                             |
-| FOR_REVIEW  | Return for correction      | DRAFT       | Accounting Reviewer / HR Certifier          | `payroll.periods.return`               | Review comment required                           | Unlock permitted inputs                    |
-| FOR_REVIEW  | Certify HR inputs          | CERTIFIED   | HR Certifying Officer                       | `payroll.periods.certify`              | Personnel, attendance, and leave checks complete  | Lock certified version                     |
-| CERTIFIED   | Revoke certification       | FOR_REVIEW  | HR Certifying Officer / Authorized Approver | `payroll.periods.revoke_certification` | Reason and no finalization                        | Audit revocation                           |
-| CERTIFIED   | Approve payroll            | APPROVED    | Payroll Approver                            | `payroll.periods.approve`              | Review, budget, and accounting controls satisfied | Lock approval version                      |
-| APPROVED    | Return before finalization | FOR_REVIEW  | Payroll Approver                            | `payroll.periods.return_approved`      | Reason; no payment release                        | Reopen controlled review                   |
-| APPROVED    | Finalize payroll           | FINALIZED   | Payroll Approver                            | `payroll.periods.finalize`             | Approved version unchanged; segregation satisfied | Immutable lines; generate outputs          |
-| FINALIZED   | Void payroll               | VOIDED      | Payroll Approver / Agency Authority         | `payroll.periods.void`                 | Formal correction case and authority              | Preserve original; create replacement path |
+| Current     | Action                     | Next        | Actor                                    | Permission                             | Validations                                                                         | Side effects and audit                                               |
+| ----------- | -------------------------- | ----------- | ---------------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| None        | Create period              | DRAFT       | Payroll Preparer                         | `payroll.periods.create`               | No duplicate period; no other open regular period                                   | Create period                                                        |
+| DRAFT       | Move cutoff                | DRAFT       | Payroll Preparer                         | `payroll.periods.create`               | Reason                                                                              | Audit Event                                                          |
+| DRAFT       | Cancel draft period        | VOIDED      | Payroll Preparer                         | `payroll.periods.create`               | Reason                                                                              | Nothing was consumed; audit                                          |
+| DRAFT       | Place or lift Payroll Hold | DRAFT       | Payroll Preparer                         | `payroll.periods.calculate`            | Employee-level blocking exception; reason                                           | Employee left out; audit                                             |
+| DRAFT       | Start calculation          | CALCULATING | Payroll Preparer                         | `payroll.periods.calculate`            | Cutoff passed; rule snapshot taken                                                  | New calculation version; queue calculation                           |
+| DRAFT       | Resolve exception          | DRAFT       | Payroll Preparer                         | `payroll.periods.calculate`            | Open exception of the current version; reason                                       | Record the actor and reason; audit                                   |
+| DRAFT       | Acknowledge warning        | DRAFT       | Payroll Preparer                         | `payroll.periods.calculate`            | Open warning of the current version; reason                                         | Record the actor and reason; audit                                   |
+| CALCULATING | Complete calculation       | FOR_REVIEW  | System                                   | Internal                               | No technical failure; results stored                                                | Run validations                                                      |
+| CALCULATING | Return on failure          | DRAFT       | System / Payroll Preparer                | `payroll.periods.reopen`               | Failure or blocking setup issue                                                     | Record failure                                                       |
+| FOR_REVIEW  | Return for correction      | DRAFT       | Accounting Reviewer / HR Certifier       | `payroll.periods.return`               | Review comment required                                                             | Unlock permitted inputs                                              |
+| FOR_REVIEW  | Acknowledge warning        | FOR_REVIEW  | Payroll Preparer                         | `payroll.periods.calculate`            | Open warning of the current version; reason                                         | Record the actor and reason; audit                                   |
+| FOR_REVIEW  | Certify HR inputs          | CERTIFIED   | HR Certifying Officer                    | `payroll.periods.certify`              | Personnel, attendance, and leave checks complete; no open blocking exception        | Lock certified version                                               |
+| CERTIFIED   | Revoke certification       | FOR_REVIEW  | HR Certifying Officer / Payroll Approver | `payroll.periods.revoke_certification` | Reason                                                                              | Supersede the review export and revoke its reviews; audit            |
+| CERTIFIED   | Confirm funding review     | CERTIFIED   | Budget Officer                           | `payroll.periods.review_funding`       | Current Certified Payroll Review Export; external reference and evidence            | Immutable Payroll Export Checkpoint Review                           |
+| CERTIFIED   | Confirm accounting review  | CERTIFIED   | Accounting Reviewer                      | `payroll.periods.review_accounting`    | Current Certified Payroll Review Export; external reference and evidence            | Immutable Payroll Export Checkpoint Review                           |
+| CERTIFIED   | Return checkpoint review   | FOR_REVIEW  | Budget Officer / Accounting Reviewer     | The reviewer's own review permission   | Current Certified Payroll Review Export; reason                                     | Revoke certification; supersede the export; revoke the other review  |
+| CERTIFIED   | Approve payroll            | APPROVED    | Payroll Approver                         | `payroll.periods.approve`              | Both checkpoint reviews confirmed on the current export; no open blocking exception | Lock approval version                                                |
+| APPROVED    | Return before finalization | FOR_REVIEW  | Payroll Approver                         | `payroll.periods.return_approved`      | Reason                                                                              | Revoke certification, the export, and its reviews                    |
+| APPROVED    | Finalize payroll           | FINALIZED   | Payroll Approver                         | `payroll.periods.finalize`             | Approved version unchanged; no open blocking exception; sources unconsumed          | Consume sources; immutable lines; post adjustments; generate outputs |
+| FINALIZED   | Request void               | FINALIZED   | Accounting Reviewer / Payroll Approver   | `payroll.periods.void`                 | Void conditions below; reason and supporting Document Version                       | Record the request; audit                                            |
+| FINALIZED   | Decline void               | FINALIZED   | Payroll Approver                         | `payroll.periods.approve_void`         | Open request by a different person; reason                                          | Close the request; audit                                             |
+| FINALIZED   | Approve void               | VOIDED      | Payroll Approver                         | `payroll.periods.approve_void`         | Open request by a different person; void conditions rechecked                       | Preserve original; release its sources; supersede outputs            |
 
 Invalid examples:
 
@@ -1048,6 +1099,221 @@ DRAFT → FINALIZED
 FOR_REVIEW → FINALIZED
 FINALIZED → DRAFT
 ```
+
+A Payroll Period is one payroll run of one Agency (#328). A regular period
+covers exactly one calendar month with one payment date, and a special period
+pays only the components it names ([ADR 0015](adr/0015-regular-payroll-period-is-one-calendar-month.md)).
+A duplicate is a second regular period, not `VOIDED`, for a month already
+covered. An Agency has at most one regular period that is not `FINALIZED` or
+`VOIDED`.
+
+"Cutoff passed" means the current time is at or after `cutoff_at`. The
+calculation then uses every Payroll Input accepted, and every Attendance
+Payroll Fact published, at or before the cutoff that no finalized payroll has
+consumed ([ADR 0014](adr/0014-consume-payroll-sources-by-cutoff.md)). An
+Attendance Period that ended before the cutoff and is not locked raises a
+warning, not a block. The cutoff moves only in `DRAFT`. Finalization rechecks
+that every source is still unconsumed and fails with a blocking exception if
+another payroll consumed one first.
+
+Each calculation takes one rule snapshot and writes a new calculation version.
+Certification and approval lock that exact version, and earlier versions are
+kept.
+
+Exceptions (#27, #328):
+
+- A blocking exception prevents certification and finalization and cannot be
+  waived. It ends when its cause is fixed and the period recalculated.
+- A warning is acknowledged with a reason.
+- After storing the lines, the calculation runs four checks (#623). Negative
+  net pay, missing data (a calculated result of a regular period with no
+  basic salary line), and a duplicate (two lines of one result that agree in
+  component, line type, rule version, quantity, rate, amount, and source)
+  block. A variance warns: an Employee whose net pay differs at all from their
+  result in the Agency's last `FINALIZED` regular period. With no such period,
+  or no prior result for the Employee, nothing is compared. The severities of
+  negative net pay and variance are the developer's rulings.
+- Only an exception of the period's current calculation version is decided,
+  once, from `OPEN`. Resolving records that the cause was fixed, only in
+  `DRAFT`, and lifts nothing: the next calculation checks again. Acknowledging
+  or resolving needs a reason and records the actor and an Audit Event.
+- A Payroll Hold leaves one Employee with a blocking exception out of the
+  period. The Employee gets no Payroll Employee Result, stays on the exception
+  report, and keeps their sources unconsumed. An exception that affects the
+  whole period, such as a missing rule every Employee needs, cannot be held
+  out.
+
+A National Payroll Rule Version loaded after the snapshot never recalculates a
+period silently (#328):
+
+| Status                  | Effect                                                                                     |
+| ----------------------- | ------------------------------------------------------------------------------------------ |
+| `DRAFT`                 | The next calculation uses it                                                               |
+| `FOR_REVIEW`            | Blocking exception; `Certify HR inputs` is refused until the period is recalculated        |
+| `CERTIFIED`, `APPROVED` | The snapshot stands and the period is flagged; the officer returns it or corrects it later |
+| `FINALIZED`             | Payroll Adjustment only                                                                    |
+
+### Checkpoint reviews (#29, #330)
+
+Budget and Accounting review are not Payroll Period statuses. Each is a Payroll
+Export Checkpoint Review recorded against the current Certified Payroll Review
+Export while the period is `CERTIFIED`. The two are independent and may be
+recorded in either order, and approval needs both confirmed on the current
+export.
+
+A returned review rejects that exact snapshot. It moves the period back to
+`FOR_REVIEW` with the review's reason, revokes the certification, supersedes
+the export, and revokes the other review. A reviewer who is only waiting, for
+example on funds, records nothing.
+
+### Payroll functions (#330)
+
+On one Payroll Period a person acts in at most one of these six functions,
+counted across every calculation version of the period. A second function is
+refused. There is no warning mode and no override.
+
+| Function          | Commands                                                                                               |
+| ----------------- | ------------------------------------------------------------------------------------------------------ |
+| Preparation       | Create period, move cutoff, cancel draft period, place or lift Payroll Hold, start calculation, reopen |
+| HR certification  | Certify HR inputs, revoke certification                                                                |
+| Budget review     | Confirm or return the funding checkpoint review                                                        |
+| Accounting review | Confirm or return the accounting checkpoint review                                                     |
+| Approval          | Approve, return before finalization, finalize, approve or decline void, release or withhold a Payslip  |
+| Disbursement      | Record a Disbursement Outcome on a Payment Instruction of the period                                   |
+
+Acknowledging a warning and resolving an exception are Preparation commands
+(#623).
+
+`Return for correction`, `Request void`, opening a Payroll Adjustment, and
+generating an export assign no function, because each only sends work back,
+proposes, or reproduces a stored result. A Payroll Approver who revokes a
+certification acts in the Approval function.
+
+There is no subject rule. Every officer is an Employee paid in the same
+period, so anyone may act on a period that holds their own Payroll Employee
+Result. The control is that no line can be overridden (#27) and that six
+different people act.
+
+This is a project rule modelled on the monetization contract (#161). No
+research file records a national rule on payroll segregation.
+
+### Source corrections (#330)
+
+A source module corrects an effect it already posted by asking Payroll to
+withdraw the Payroll Input. Payroll's answer depends on where the input is:
+
+| Input                                                                               | Payroll's answer                                                                                              |
+| ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `PENDING`, and no live calculation uses it, or the period that uses it is `DRAFT`   | The input becomes `CANCELLED`. A replacement is a new Payroll Input linked to it                              |
+| `PENDING`, used by a `CALCULATING`, `FOR_REVIEW`, `CERTIFIED`, or `APPROVED` period | The input becomes `CANCELLED`, and the period gets a blocking exception until it is returned and recalculated |
+| `CONSUMED` by a `FINALIZED` period                                                  | The input is unchanged. Payroll opens a Payroll Adjustment, or joins the open one, and returns its identifier |
+
+The middle row is stricter than a late rule version, which only flags the
+period. Paying a cancelled leave monetization while Leave restores the credits
+would pay twice.
+
+An Attendance adjustment publication needs none of this. Its facts are deltas
+that the next period consumes
+([ADR 0014](adr/0014-consume-payroll-sources-by-cutoff.md)).
+
+### Corrections after finalization (#330)
+
+A finalized payroll is corrected in one of two ways
+([ADR 0016](adr/0016-payroll-corrections-are-recalculated-differences.md)).
+
+**Payroll Adjustment.** Payroll recalculates one Employee's result for one past
+Payroll Period and keeps the line-by-line difference. No user enters an
+amount. A positive difference is additional pay, and a negative one is a
+recovery. An adjustment is `OPEN`, then `POSTED` or `CANCELLED`, and opens in
+one of three ways:
+
+| Origin                                                        | Opened by                                                                                                             |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| A source correction on an input a finalized payroll consumed  | Payroll, on the handoff                                                                                               |
+| A Payroll Hold                                                | Payroll, when the period with the hold finalizes                                                                      |
+| A retroactive National Payroll Rule Version or Personnel fact | A user with `payroll.inputs.adjust`, with a reason, for one finalized period and one Employee or all of its Employees |
+
+Payroll never opens a recalculation on its own. An Employee and past period
+have at most one open adjustment, and a later cause joins it. A recalculation
+request is refused while a period past `DRAFT` and not yet `FINALIZED`
+already carries the adjustment, since its difference is calculated; it is
+asked again once that period is finalized or returned to `DRAFT` (#356).
+
+- An open adjustment has no amount. Each calculation of the period that
+  carries it computes the difference against the original result plus every
+  adjustment already posted for that Employee and period. Finalization posts
+  it.
+- The next regular Payroll Period carries every open adjustment as Payroll
+  Lines linked to it. The period's own review chain approves them, so an
+  adjustment has no separate approval.
+- A special Payroll Period may name adjustments as its content, to pay
+  positive ones before the next regular period. This is the supplemental
+  payroll. It never carries a negative one.
+- The month of an Employee under a Payroll Hold is an adjustment against an
+  empty original, calculated for the held month's dates, rules, and salary. A
+  hold does not carry over: an Employee who is still blocked is held again,
+  and both months stay owed.
+- An Employee with no pay in the carrying period, such as a separated
+  Employee, gets a Payroll Employee Result that holds only the adjustment
+  lines.
+- A negative adjustment is deducted only under a final and executory COA
+  decision that decrees the obligation (#661,
+  [authorities](research/salary-overpayment-recovery-authorities.md)). An
+  Agency order, an audit finding, and a disallowance that is not yet final
+  authorize nothing. The deduction is the whole amount, or the monthly amount
+  COA approved on the Employee's installment request. It comes after BIR,
+  PhilHealth, GSIS, and HDMF obligations and never takes net take-home pay
+  below the floor of the General Appropriations Act in force. What a period
+  cannot take stays owed.
+- An Employee with no later pay is not collected from through payroll, and
+  LingkodHR records no cash collection.
+- Until #648 builds this, a negative adjustment stays `OPEN` and reported, and
+  no period carries it. No authority found settles consent without a COA
+  decision, the date a COA-decreed obligation is incurred, the installment
+  schedule in force, or the FY 2027 deduction list and floor. Each blocks the
+  part of #648 that needs it.
+- #648 builds the COA route only
+  ([ADR 0017](adr/0017-recover-a-negative-adjustment-as-a-coa-deduction-obligation.md)).
+  A user with `payroll.deductions.manage` records the final and executory COA
+  decision, with its Notice of Finality of Decision or COA Order of Execution
+  as the authority, as a Deduction Obligation payable to
+  `NATIONAL_GOVERNMENT_COA_DECISION` that names the adjustment. Its balance is
+  the negative difference Payroll calculated, not entered. Its scheduled
+  amount is the whole amount or COA's approved monthly amount, as recorded,
+  with no check against COA's installment policy. Its date incurred is the
+  date the decision became final and executory, a project decision. Recording
+  it posts the adjustment, and each regular period's own review chain then
+  approves the deductions. A cash payment at the cashier is a change of the
+  obligation with the official receipt, or its end. There is no consent
+  route.
+- No authority found addresses negative net pay. A recovery never produces
+  it, because of the floor. By the developer's ruling, it is a blocking
+  exception (#623).
+- The tax and contribution treatment of a difference is specified with #348,
+  #350, and #632.
+
+**Void and replace.** A void applies only when the whole payroll is wrong and
+no money has moved. The void conditions are:
+
+- for a regular period, the Agency has no later regular period that is not
+  `VOIDED`. A later draft is cancelled first;
+- no Payment Instruction of the period has `SUBMITTED`, `ACCEPTED`, or
+  `SETTLED` as its latest Disbursement Outcome.
+
+One person requests the void with a reason and a supporting Document Version,
+and a different person approves it. On approval:
+
+- the period and its results become `VOIDED` and stay readable;
+- its Payroll Inputs return to `PENDING`, and its Attendance Payroll Facts and
+  once-only Authorized Payroll Component Inputs are released, so the
+  replacement consumes them;
+- its Payslips and exports are superseded;
+- every open Payroll Adjustment against it is cancelled, and an input whose
+  source correction was waiting in one becomes `CANCELLED`;
+- every adjustment it carried reopens.
+
+The replacement is a new regular period for the same month, through the normal
+workflow. After money has moved, every correction is a Payroll Adjustment.
 
 ---
 
@@ -1063,14 +1329,31 @@ WITHHELD
 SUPERSEDED
 ```
 
-| Current    | Action           | Next       | Actor                     | Permission                   | Validations                | Side effects                               |
-| ---------- | ---------------- | ---------- | ------------------------- | ---------------------------- | -------------------------- | ------------------------------------------ |
-| None       | Generate         | GENERATING | System                    | Internal                     | Payroll FINALIZED          | Queue PDF                                  |
-| GENERATING | Mark ready       | READY      | System                    | Internal                     | File generated and secured | Store document                             |
-| READY      | Release          | RELEASED   | Payroll Approver / System | `payroll.payslips.release`   | Release policy satisfied   | Notify employee                            |
-| READY      | Withhold release | WITHHELD   | Payroll Approver          | `payroll.payslips.withhold`  | Authorized reason          | Prevent employee access                    |
-| WITHHELD   | Release          | RELEASED   | Payroll Approver          | `payroll.payslips.release`   | Issue resolved             | Notify employee                            |
-| RELEASED   | Supersede        | SUPERSEDED | Payroll Approver          | `payroll.payslips.supersede` | Replacement payroll exists | Keep historical access according to policy |
+| Current                               | Action                  | Next       | Actor            | Permission                  | Validations                | Side effects                                            |
+| ------------------------------------- | ----------------------- | ---------- | ---------------- | --------------------------- | -------------------------- | ------------------------------------------------------- |
+| None                                  | Generate                | GENERATING | System           | Internal                    | Payroll FINALIZED          | Queue PDF                                               |
+| GENERATING                            | Mark ready              | READY      | System           | Internal                    | File generated and secured | Store document                                          |
+| READY                                 | Release period payslips | RELEASED   | Payroll Approver | `payroll.payslips.release`  | Payroll FINALIZED          | Every READY payslip of the period; notify each Employee |
+| READY                                 | Withhold release        | WITHHELD   | Payroll Approver | `payroll.payslips.withhold` | Reason                     | Employee cannot read it; audit                          |
+| WITHHELD                              | Release                 | RELEASED   | Payroll Approver | `payroll.payslips.release`  | Reason                     | Notify employee                                         |
+| GENERATING, READY, RELEASED, WITHHELD | Supersede               | SUPERSEDED | System           | Internal                    | Payroll VOIDED             | Employee can no longer read it                          |
+
+A Payslip states one finalized Payroll Employee Result. It is not proof of
+payment (#330).
+
+- The Payroll Approver releases by hand, with one command for the whole
+  finalized period. Nothing releases automatically, and release does not wait
+  on Disbursement Outcomes.
+- Withholding hides one `READY` Payslip from its Employee. It never stops
+  payment: the Payment Instruction is unaffected, and leaving an Employee out
+  of a payroll is a Payroll Hold. A `RELEASED` Payslip cannot be withheld.
+- A Payslip is superseded only when its payroll is voided, and the system does
+  it. A Payroll Adjustment never supersedes one, because the original still
+  states what was paid. The difference shows on the Payslip of the period that
+  carries it.
+- An Employee reads only their own `RELEASED` Payslips.
+
+No national rule on issuing a payslip is on file. This is a project policy.
 
 ---
 
@@ -1475,6 +1758,8 @@ Sensitive PDS fields require field-level authorization even when the role has ge
 | `leave.applications.cancel`             |           — |        C |            — |          — |        — |              — |                  A |                — |       — |
 | `leave.applications.reject_cancel`      |           — |        C |            — |          — |        — |              — |                  A |                — |       — |
 | `leave.applications.apply_cancellation` |           A |        C |            — |          — |        — |              — |                  — |                C |       — |
+| `leave.deficit_charges.read`            |           A |        A |            R |          S |        O |              — |                  R |                R |       R |
+| `leave.deficit_charges.run`             |           A |        C |            — |          — |        — |              — |                  — |                — |       — |
 | `leave.mandatory_assessments.read`      |           A |        A |            — |          S |        O |              — |                  — |                — |       R |
 | `leave.mandatory_assessments.evaluate`  |           A |        C |            — |          — |        — |              — |                  — |                — |       — |
 | `leave.monetization.create`             |           A |        C |            — |          S |        O |              — |                  — |                — |       — |
@@ -1525,39 +1810,101 @@ Sensitive PDS fields require field-level authorization even when the role has ge
 
 ## 6.10 Payroll
 
-| Permission                         | Payroll Preparer | HR Certifier | Budget Officer | Accounting Reviewer | Payroll Approver | Cashier | HR Admin | Auditor |
-| ---------------------------------- | ---------------: | -----------: | -------------: | ------------------: | ---------------: | ------: | -------: | ------: |
-| `payroll.periods.read`             |                A |            A |              A |                   A |                A |       R |        C |       R |
-| `payroll.periods.create`           |                A |            — |              — |                   — |                — |       — |        — |       — |
-| `payroll.periods.calculate`        |                A |            — |              — |                   — |                — |       — |        — |       — |
-| `payroll.periods.return`           |                C |            A |              C |                   A |                A |       — |        — |       — |
-| `payroll.periods.certify`          |                — |            A |              — |                   — |                — |       — |        — |       — |
-| `payroll.periods.approve`          |                — |            — |              — |                   C |                A |       — |        — |       — |
-| `payroll.periods.finalize`         |                — |            — |              — |                   — |                A |       — |        — |       — |
-| `payroll.periods.void`             |                — |            — |              — |                   C |                A |       — |        — |       — |
-| `payroll.inputs.read`              |                A |            A |              R |                   A |                A |       — |        C |       R |
-| `payroll.inputs.adjust`            |                A |            C |              — |                   C |                C |       — |        — |       — |
-| `payroll.compensation.read`        |                A |            A |              C |                   A |                A |       R |        C |       R |
-| `payroll.compensation.manage`      |                C |            C |              — |                   — |                — |       — |        A |       — |
-| `payroll.deductions.manage`        |                A |            C |              — |                   C |                — |       — |        C |       — |
-| `payroll.payslips.read`            |                A |            C |              — |                   R |                A |       R |        C |       R |
-| `payroll.payslips.release`         |                — |            — |              — |                   — |                A |       — |        — |       — |
-| `payroll.registers.generate`       |                A |            A |              A |                   A |                A |       A |        C |       R |
-| `payroll.payment_exports.generate` |                C |            — |              — |                   A |                A |       A |        — |       R |
-| `payroll.disbursement.update`      |                — |            — |              — |                   C |                C |       A |        — |       R |
-| `payroll.audit.read`               |                R |            R |              R |                   R |                R |       R |        R |       A |
+| Permission                             | Payroll Preparer | HR Certifier | Budget Officer | Accounting Reviewer | Payroll Approver | Cashier | HR Admin | Auditor |
+| -------------------------------------- | ---------------: | -----------: | -------------: | ------------------: | ---------------: | ------: | -------: | ------: |
+| `payroll.periods.read`                 |                A |            A |              A |                   A |                A |       R |        C |       R |
+| `payroll.periods.create`               |                A |            — |              — |                   — |                — |       — |        — |       — |
+| `payroll.periods.calculate`            |                A |            — |              — |                   — |                — |       — |        — |       — |
+| `payroll.periods.reopen`               |                A |            — |              — |                   — |                — |       — |        — |       — |
+| `payroll.periods.return`               |                C |            A |              C |                   A |                A |       — |        — |       — |
+| `payroll.periods.certify`              |                — |            A |              — |                   — |                — |       — |        — |       — |
+| `payroll.periods.revoke_certification` |                — |            A |              — |                   — |                A |       — |        — |       — |
+| `payroll.periods.review_funding`       |                — |            — |              A |                   — |                — |       — |        — |       — |
+| `payroll.periods.review_accounting`    |                — |            — |              — |                   A |                — |       — |        — |       — |
+| `payroll.periods.approve`              |                — |            — |              — |                   C |                A |       — |        — |       — |
+| `payroll.periods.return_approved`      |                — |            — |              — |                   — |                A |       — |        — |       — |
+| `payroll.periods.finalize`             |                — |            — |              — |                   — |                A |       — |        — |       — |
+| `payroll.periods.void`                 |                — |            — |              — |                   C |                A |       — |        — |       — |
+| `payroll.periods.approve_void`         |                — |            — |              — |                   — |                A |       — |        — |       — |
+| `payroll.inputs.read`                  |                A |            A |              R |                   A |                A |       — |        C |       R |
+| `payroll.inputs.adjust`                |                A |            C |              — |                   C |                C |       — |        — |       — |
+| `payroll.compensation.read`            |                A |            A |              C |                   A |                A |       R |        C |       R |
+| `payroll.compensation.manage`          |                C |            C |              — |                   — |                — |       — |        A |       — |
+| `payroll.deductions.manage`            |                A |            C |              — |                   C |                — |       — |        C |       — |
+| `payroll.payslips.read`                |                A |            C |              — |                   R |                A |       R |        C |       R |
+| `payroll.payslips.release`             |                — |            — |              — |                   — |                A |       — |        — |       — |
+| `payroll.payslips.withhold`            |                — |            — |              — |                   — |                A |       — |        — |       — |
+| `payroll.registers.generate`           |                A |            A |              A |                   A |                A |       A |        C |       R |
+| `payroll.payment_exports.generate`     |                C |            — |              — |                   A |                A |       A |        — |       R |
+| `payroll.disbursement.update`          |                — |            — |              — |                   C |                C |       A |        — |       R |
+| `payroll.accounting_exports.generate`  |                — |            — |              — |                   A |                — |       — |        — |       — |
+| `payroll.export_detail.read`           |                — |            — |              — |                   A |                — |       — |        — |       — |
+| `payroll.export_outcomes.record`       |                — |            — |              — |                   A |                — |       — |        — |       — |
+| `payroll.legacy_registers.compare`     |                A |            — |              — |                   — |                — |       — |        — |       — |
+| `payroll.audit.read`                   |                R |            R |              R |                   R |                R |       R |        R |       A |
 
-Recommended separation:
+`payroll.periods.read`, held Agency-wide, reads a period's Payroll Exceptions
+(#623). `payroll.periods.void` requests a void, and
+`payroll.periods.approve_void` approves or declines it. `payroll.inputs.adjust` opens a Payroll Adjustment for
+recalculation, where it enters no amount, and records or approves an Authorized
+Payroll Component Input (#346). `payroll.compensation.read`, held
+Agency-wide, reads an Employee's compensation basis and the source of each
+value (#332). `payroll.compensation.manage`, held
+Agency-wide, records and ends an Agency Payroll Applicability (#618).
+`payroll.deductions.manage`, held Agency-wide,
+records, changes, and ends an Employee's Deduction Obligations, and records
+the issuer's Contribution Billing of a `DRAFT` regular Payroll Period
+(payroll-schema.md §9, #349). There is no `payroll.payslips.supersede`:
+the system supersedes a Payslip when its payroll is voided (§5.21).
 
-```text
-Payroll Preparer ≠ Payroll Approver
-```
+`payroll.legacy_registers.compare`, held Agency-wide, imports a legacy
+payroll register for a `FINALIZED` period and reads the comparisons, which
+report where its amounts differ from the finalized Payroll Lines by Employee
+and pay component (#12 story 12). It claims no payroll function and changes
+no payroll data (payroll-schema.md §12, #359).
 
-and, where staffing permits:
+`payroll.payment_exports.generate`, held Agency-wide, generates the
+Payment Export of a `FINALIZED` period and downloads its CSV, which carries
+full account numbers, and its masked reconciliation summary; each download is
+an Audit Event (payroll-schema.md §12, #337). The same permission retries a
+Payment Instruction whose latest Disbursement Outcome is `REJECTED` or
+`RETURNED`, with a reason, once its Employee's destination is corrected: a
+superseding Payment Export with one new instruction linked to the prior one,
+to the same payee for the same amount. A payee or amount change is a Payroll
+Adjustment (payroll-schema.md §12, #643).
 
-```text
-Payroll Approver ≠ Cashier / Disbursing Officer
-```
+`payroll.disbursement.update`, held Agency-wide, records a Disbursement
+Outcome on a Payment Instruction of a `FINALIZED` period, and claims the
+Disbursement function. Outcomes are append-only, and `REJECTED` and
+`RETURNED` need a reason (payroll-schema.md §12, #642).
+
+`payroll.registers.generate`, held Agency-wide, generates the Payroll
+Register of a `FINALIZED` period, or returns the one already generated; the
+generation is an Audit Event (payroll-schema.md §12, #353). Like generating
+the Payment Export, it claims no payroll function.
+
+The same permission generates and reads the Contribution Summary and the
+GSIS, PhilHealth, Pag-IBIG, and Employees' Compensation Remittance Schedules
+of a `FINALIZED` period: Structured Exports for review that file and remit
+nothing (payroll-schema.md §12, #354).
+
+It also generates and reads the Tax Summary, the Loan Remittance Summary by
+payee, and the Deduction Register of a `FINALIZED` period: Structured
+Exports for review that are no BIR form and file or remit nothing
+(payroll-schema.md §12, #646).
+
+`payroll.accounting_exports.generate`, held Agency-wide, generates the
+Finalized Payroll Accounting Support Export of a `FINALIZED` period and
+downloads it. `payroll.export_detail.read` downloads its Employee Detail
+Companion, which holds employee-level pay, and
+`payroll.export_outcomes.record` records a Payroll Export External Outcome
+against it. Each download is an Audit Event and is not an outcome
+(payroll-schema.md §12, #355).
+
+Holding a permission is not enough. On one Payroll Period a person acts in at
+most one payroll function: preparation, HR certification, Budget review,
+Accounting review, approval, or disbursement. A second function is refused
+(§5.20, #330).
 
 ---
 
@@ -1627,9 +1974,9 @@ Supervisors may not finalize their own rating unless the agency's approved hiera
 
 ## 7.1 Mandatory baseline checks
 
-The system shall prevent or warn against these combinations for the same transaction:
+The system shall prevent or warn against these combinations for the same transaction. The payroll combination in item 1 is always prevented:
 
-1. The payroll preparer must not be the sole payroll approver.
+1. A person must not act in more than one payroll function on the same Payroll Period: preparation, HR certification, Budget review, Accounting review, approval, or disbursement (§5.20).
 2. A user must not approve their own leave application.
 3. A user must not approve their own overtime or CTO request.
 4. A selection-board member must not act on a record where a declared conflict exists.
@@ -1652,6 +1999,10 @@ The agency should review assignments where one person holds:
 - Records Officer and unrestricted document-deletion authority;
 - DPO and operational HR editing roles;
 - Auditor and operational write roles.
+
+This list is advice about role assignments. It does not relax §7.1: a person
+who holds two payroll roles still acts in only one payroll function on each
+Payroll Period.
 
 ---
 
@@ -1739,11 +2090,14 @@ Overrides requiring additional approval include:
 - leave-credit adjustment;
 - locked attendance adjustment;
 - COC adjustment;
-- payroll-line override;
 - finalized payroll void;
 - performance-rating amendment;
 - clearance waiver;
 - Agency Membership reactivation after Agency Membership Suspension.
+
+A payroll line is not on this list. No user overrides a National Payroll Rule
+Version or a calculated line (#27). A finalized payroll void is requested by
+one person and approved by another (§5.20, #330).
 
 ---
 

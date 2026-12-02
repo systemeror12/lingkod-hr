@@ -639,7 +639,8 @@ The system shall calculate:
 - official business, official travel, training, approved non-leave absence, and posted-leave coverage;
 - incomplete, duplicate, out-of-order, unmatched, and ambiguous time events as blocking Attendance Exceptions;
 - holiday and work-arrangement classification from the exact effective versions;
-- factual outside-schedule and statutory-night-window minutes without treating them as authorized overtime, COC, night differential, or compensation.
+- factual outside-schedule minutes and statutory-night-window minutes, the 6:00 p.m. to 6:00 a.m. window of RA No. 11701, without treating them as authorized overtime, COC, night differential, or compensation;
+- night-duty minutes: worked expected-duty minutes inside that window, which Attendance Period Lock publishes as the approved night hours Payroll prices.
 
 Calculations shall use exact whole minutes without a default grace period or timestamp rounding. One immutable Attendance Day calculation version shall preserve its governing service applicability, Schedule Assignment, Work Schedule Version, Work Arrangement Version, Holiday Calendar Version, source records, rules, and non-overlapping Attendance Day Segments. Missing or conflicting authoritative input shall fail closed as an Attendance Exception.
 
@@ -661,9 +662,9 @@ Submitting an Attendance Period for review shall create an immutable Attendance 
 
 An HR Officer shall approve an Attendance Period Version, and a different HR Administrator shall lock it. Lock shall fail closed unless Attendance Period Reconciliation proves complete applicability, current approved submissions and Attendance Day versions, no unresolved exceptions or corrections, unchanged source bindings, valid routed authority, and matching DTR and payroll-publication counts and minute totals.
 
-Locking shall atomically create Finalized Daily Time Records, one immutable and idempotent Attendance Payroll Publication, and audit and outbox records. Attendance Payroll Facts shall identify the Employee, Work Date, classification, exact nonnegative minutes, source Attendance Day version, holiday classification, and stable source key without assigning a rate, amount, deduction, or target payroll period. Posted leave remains Leave-owned for payroll effects.
+Locking shall atomically create Finalized Daily Time Records, one immutable and idempotent Attendance Payroll Publication, and audit and outbox records. Attendance Payroll Facts shall identify the Employee, Work Date, classification, exact nonnegative minutes, source Attendance Day version, holiday classification, and stable source key without assigning a rate, amount, deduction, or target payroll period. Posted leave remains Leave-owned for payroll effects, and Leave charges tardiness and undertime facts through Attendance Deficit Charges. Each Attendance Day with night-duty minutes publishes one night-duty fact; a Day without them publishes none.
 
-A Locked Attendance Adjustment shall create and lock a complete successor Attendance Period Version rather than reopen its predecessor. Its adjustment publication shall link the predecessor, omit unchanged facts, and state each changed fact's prior value, corrected value, and nonnegative `INCREASE` or `DECREASE` difference. Outside-schedule and statutory-night-window minutes shall remain separate factual candidate-hours handoffs to Overtime and COC processing.
+A Locked Attendance Adjustment shall create and lock a complete successor Attendance Period Version rather than reopen its predecessor. Its adjustment publication shall link the predecessor, omit unchanged facts, and state each changed fact's prior value, corrected value, and nonnegative `INCREASE` or `DECREASE` difference. A changed night-duty quantity shall publish as such a difference. Outside-schedule minutes, including those in the night window, shall remain separate factual candidate-hours handoffs to Overtime and COC processing.
 
 ---
 
@@ -738,6 +739,38 @@ The balance contract shall distinguish:
 - currently available credits after those commitments and the transaction under
   review.
 
+Tardiness and undertime shall be charged to vacation leave through Attendance
+Deficit Charges (CSC MC No. 41, s. 1998, section 34;
+[ADR 0012](adr/0012-charge-each-attendance-deficit-fact-once.md)). After each
+Attendance Period Lock or Locked Attendance Adjustment, Leave shall read the
+Attendance Payroll Publication through Attendance's application service and,
+with no human step, create one immutable charge for each `TARDINESS` or
+`UNDERTIME` Attendance Payroll Fact, unique by that fact. An `ABSENCE` fact
+shall never be charged (section 50).
+
+Each charge on a Work Date with 480 expected minutes shall convert the fact's
+minutes to a fraction of a day through MC No. 41 Table II and draw on the
+Employee's vacation Leave Account in Work
+Date order: the posted balance as of the Work Date, or the current posted
+balance when lower, less active Leave Credit Commitments. The covered part
+shall post one negative Leave Ledger Entry effective on the Work Date. The
+uncovered part shall be the Unpaid Deficit Remainder (section 56), which Leave
+shall send to Payroll as one Payroll Input in the same transaction. Sick leave
+shall never be charged; undertime for health reasons shall be an ordinary sick
+Leave Application over those hours.
+
+A charge shall be decided once. A later credit posting, restoration, or
+cancellation shall not reopen it. Only an adjustment publication shall change
+it: Leave shall reverse the earlier charge's ledger entry, create a successor
+charge from the corrected minutes, and send Payroll a linked correcting input.
+
+A fact shall convert only on a Work Date with 480 expected minutes. Any other
+fact shall stay uncharged, with its reason, as shall a fact when the Employee
+has no applicable vacation Leave Policy Version and Leave Account. The primary
+texts state no conversion for a compressed-workweek day of 600 minutes, a
+part-time day, or a flexible-hours tardiness or undertime fact (#654).
+Rerunning the charge shall pick the fact up once a decision names the rule.
+
 Ordinary vacation and sick leave rules, category-specific units, transfers,
 restorations, forfeitures, and Agency configuration boundaries are documented in
 [the authoritative leave research](research/authoritative-leave-credit-and-mandatory-leave-rules.md).
@@ -783,6 +816,14 @@ accepted assessment, or route binding shall create a new Leave Application
 Version and restart evaluation, certification, and routing. Reviewer comments,
 task assignment, notification delivery, and display-only corrections remain
 Audit Events and do not create a new version.
+
+A requested day on a compressed or flexible schedule shall take its unit from
+the rule the leave research records for that schedule. A full day of VL or SL
+on a four-workday, 10-hour compressed day is 1.25 credit days, and 1 day after
+reversion to an 8-hour day (CSC MC No. 6, s. 2026, Policies section V.B.2.6). A
+flexible-hours absence is charged in proportion to the hours required for that
+day (MC No. 41, section 30). Where no unit is stated, such as for part-time
+service, submission shall fail closed (#654).
 
 Structured Leave records are authoritative. Generated and uploaded official
 forms are immutable Document Versions linked to the exact application stage.
@@ -1021,13 +1062,27 @@ The rule engine shall support restrictions based on employee category, work arra
 
 # 17. Government Payroll Requirements
 
-## PAY-001 Payroll profiles
+## PAY-001 Appointed Personnel Payroll Rule Set
 
-Payroll rules shall be separated by personnel category:
+Payroll shall calculate pay for admitted Appointed Personnel through one
+Appointed Personnel Payroll Rule Set (#27). It covers civilian NGA personnel
+appointed to authorized plantilla items, appointed casual personnel, and
+appointed contractual personnel. There are no separate plantilla, casual, or
+contractual payroll profiles.
 
-- plantilla personnel;
-- casual or contractual personnel where covered by the agency profile;
-- Job Order or Contract of Service personnel through a distinct payment profile.
+The rule set shall support these pay bases as effective-dated variants (#27):
+
+- monthly full-time salary;
+- proportional part-time salary;
+- the official casual daily wage.
+
+Special-regime populations are outside the Reference Agency Profile. An
+unsupported category-specific rule shall block processing rather than inherit
+plantilla behavior (#27).
+
+JO/COS Service Payments are outside payroll. A Service Payment and its
+contributions and taxes are never a Payroll Employee Result or a Payroll Line
+(#21, #27).
 
 ## PAY-002 Salary basis
 
@@ -1041,36 +1096,120 @@ For plantilla personnel, the system shall use:
 - step-increment actions;
 - statutory and special-law adjustments.
 
+Basic salary for a monthly-paid Employee who assumes duty or separates inside a calendar month has no complete recorded rule. Salary starts on the date of actual assumption to duty shown in the Certification of Assumption to Duty (ORAOHRA sec. 23). No national authority found fixes the divisor, paid days, last paid day, or rounding. Until one is recorded, the system shall give that Employee a blocking exception and create no Payroll Line. PERA and the GSIS, PhilHealth, Pag-IBIG, and Employees' Compensation contributions for that month also block. The PhilHealth base is the fixed basic rate. Employees' Compensation is due for both the month of assumption and the month of separation ([authorities](research/partial-month-basic-salary-authorities.md); [components](research/partial-month-component-authorities.md)).
+
 ## PAY-003 Compensation components
 
-The system shall support effective-dated:
+Every earning shall come from a Native Payroll Component or an Authorized
+Payroll Component Input. The system shall provide no free-form formula and no
+free-form pay item (#27, #43).
 
-- basic salary;
-- PERA and other authorized allowances;
-- RATA where applicable;
-- hazard, subsistence, laundry, or special-law benefits where configured;
-- overtime pay;
-- leave monetization;
-- bonuses and incentives authorized by current issuances;
-- deductions for absence, tardiness, and undertime;
-- loans and agency deductions;
-- adjustments and refunds.
+The rule set shall calculate these Native Payroll Components from an applicable
+National Payroll Rule Version and authoritative source facts (#27, as narrowed
+by #43):
+
+- basic salary on the monthly full-time, proportional part-time, and casual
+  daily-wage bases;
+- the salary effect of absence without pay, with tardiness and undertime first
+  charged under the government leave rules;
+- PERA;
+- a cash uniform or clothing allowance, once the Agency records its Agency
+  Payroll Applicability;
+- commutable RATA for eligible incumbents;
+- mid-year bonus, year-end bonus, and cash gift;
+- overtime pay from approved overtime quantities;
+- leave monetization from an approved number of days.
+
+Payroll Adjustments follow PAY-008.
+
+Three variants are calculated only from an Authorized Payroll Component Input
+that carries its authority. A missing input shall block the affected line
+(#43):
+
+- a medical-allowance cash line requires the Agency grant mode, amount and
+  schedule, qualification, and supporting authority. A procured group HMO is
+  outside payroll;
+- night-shift differential requires the effective-dated percentage the agency
+  head selected within the national 20% ceiling. Approved night hours are a
+  native source quantity: the worked scheduled-duty minutes between 18:00 and
+  06:00 that Attendance publishes at Attendance Period Lock (RA No. 11701).
+  Night overtime is excluded, because stacking the differential with overtime
+  pay is unexamined (#328);
+- reimbursable RATA requires the approved actual amount. The national
+  calculation enforces eligibility and ceilings.
+
+Honoraria, hazard, subsistence, laundry, Magna Carta or other special-law
+benefits, and agency-specific compensation shall enter only as Authorized
+Payroll Component Inputs until a complete applicable authority and calculation
+rule are sourced. Any other bonus or incentive shall enter as agency-specific
+compensation with its issuance (#328). A component without lawful authority or
+an allowed classification is unsupported (#27).
+
+An Authorized Payroll Component Input is its own approved, effective-dated
+Agency record, not a Payroll Input. It shall carry its authority, source,
+effective period, the whole Agency or one named Employee, one amount, rate, or
+quantity, whether it is paid once or in every regular Payroll Period, and its
+approval by someone other than its recorder. It needs no separate Agency
+Payroll Applicability (#27, #328).
+
+Salary schedules and tranche rules, and each annual GAA's component
+definitions, eligibility constraints, caps, amounts, and exclusions, are
+immutable, effective-dated National Payroll Rule Versions. Each is held once
+for the whole platform, loaded by a platform operator from a reviewed file that
+cites its source, and read-only inside the application. It applies to every
+Agency by its effectivity, and no Agency user authors, copies, activates, or
+overrides it (#27, #328,
+[ADR 0013](adr/0013-platform-wide-national-payroll-rule-versions.md)). A
+conditional component stays disabled until the Agency records its Agency
+Payroll Applicability: the authority, funding, and effective period, for the
+whole Agency or one named Employee (#27, #328).
+
+PERA, the clothing and medical allowances, RATA, the bonuses, the cash gift,
+and their conditions and amounts shall be revalidated against each fiscal
+year's GAA (#43). A rule or an Agency Payroll Applicability that rests on a
+fiscal year's GAA shall end on 31 December of that year and need a successor
+(#328). A missing or expired required rule shall block the affected
+calculation. It shall never fall back to an older version, a default rate, or a
+formula (#27, #43).
+
+Payroll shall deduct salary for tardiness and undertime only from the Unpaid
+Deficit Remainder that Leave sends as a Payroll Input, never from Attendance
+Payroll Facts. It shall read `ABSENCE` facts from Attendance. An Employee whose
+tardiness and undertime facts in a consumed Attendance Payroll Publication are
+not all charged shall raise a blocking exception.
+
+Leave shall send one Payroll Input for each leave-without-pay allocation line,
+carrying its day quantity per Work Date and no rate. Payroll shall value each
+calendar month's days at the monthly salary in effect on those Work Dates,
+divided by 22 (CSC MC No. 8, s. 2014; #328). Paid leave needs no Payroll Input.
 
 ## PAY-004 Deductions and employer shares
 
-The system shall support configurable:
+The system shall support:
 
 - GSIS premiums and loan deductions;
 - PhilHealth contributions;
 - Pag-IBIG contributions and loans;
+- employer-only Employees' Compensation;
 - BIR withholding tax;
 - employee association or cooperative deductions;
 - court or legal deductions;
 - other authorized deductions.
 
+Contribution coverage, bases, rates, floors, ceilings, and share rules, and BIR
+tax tables and treatment, are National Payroll Rule Versions, not Agency
+configuration. The system shall calculate expected statutory contributions
+from the applicable version and reconcile them against issuer-validated
+billing. An unresolved discrepancy shall block finalization (#27).
+
+Loans and third-party deductions are issuer-validated obligations that the
+Agency records or imports. Payroll shall apply the national payee
+restrictions, priority order, and net-take-home floor to them. It shall not
+calculate external loan interest or amortization (#27).
+
 ## PAY-005 Payroll workflow
 
-Payroll shall include:
+A Payroll Period is one payroll run of one Agency, in these statuses:
 
 ```text
 DRAFT
@@ -1082,16 +1221,95 @@ FINALIZED
 VOIDED
 ```
 
+A regular Payroll Period shall cover exactly one calendar month and have one
+payment date. The Agency sets only its cutoff and payment date. An Agency that
+pays salary in installments is unsupported
+([ADR 0015](adr/0015-regular-payroll-period-is-one-calendar-month.md)). A
+special Payroll Period shall pay only the components it names. It shall
+calculate no basic salary and no contributions for its own dates, read no
+attendance, and withhold tax on its taxable lines through the same calculator
+and year-to-date figures as a regular period (#328). It may name Payroll
+Adjustments as its content (PAY-008).
+
+A second regular period for a month already covered by one that is not `VOIDED`
+is a duplicate. An Agency shall have at most one regular period that is not
+`FINALIZED` or `VOIDED`. The Payroll Preparer may cancel a `DRAFT` period, with
+a reason, which makes it `VOIDED` (#330).
+
+A calculation shall use every Payroll Input accepted, and every Attendance
+Payroll Fact published, at or before the period's cutoff that no finalized
+payroll has consumed. Each is consumed exactly once, by the first payroll
+finalized after it, so a late fact reduces a later period's pay. Calculation
+shall not start before the cutoff, and the Payroll Preparer may move the cutoff
+only while the period is `DRAFT`
+([ADR 0014](adr/0014-consume-payroll-sources-by-cutoff.md)).
+
+Only Leave and Overtime post Payroll Inputs: leave without pay, the Unpaid
+Deficit Remainder, leave monetization, and certified overtime hours. Payroll
+reads Attendance and Personnel facts through their owning services (#328).
+
+Each calculation shall take one rule snapshot and write a new calculation
+version. Every version's results are kept. The snapshot references every
+National Payroll Rule Version in effect on any date of the period and each
+Agency Payroll Applicability and Authorized Payroll Component Input used.
+
+A rule version loaded after a snapshot shall never recalculate a payroll
+silently (#328):
+
+| Period status           | Effect                                                                           |
+| ----------------------- | -------------------------------------------------------------------------------- |
+| `DRAFT`                 | The next calculation uses it                                                     |
+| `FOR_REVIEW`            | Blocking exception; certification is refused until the period is recalculated    |
+| `CERTIFIED`, `APPROVED` | The snapshot stands and the period is flagged for return or for later correction |
+| `FINALIZED`             | Payroll Adjustment only, through PAY-008                                         |
+
+No blocking exception shall be waived. A warning, such as a variance, zero net
+pay, or an unlocked Attendance Period that ended before the cutoff, is
+acknowledged with a reason. The Payroll Preparer may place a Payroll Hold, with
+a reason, to leave one Employee who has a blocking exception out of the period
+so the rest can proceed. The held Employee gets no Payroll Employee Result,
+stays on the exception report, and keeps their sources unconsumed. An exception
+that affects the whole period cannot be held out (#328). The held month is paid
+later as a Payroll Adjustment (PAY-008).
+
+After storing the lines, each calculation checks its results (#623):
+
+- negative net pay blocks, by the developer's ruling;
+- a variance warns, by the developer's ruling, when an Employee's net pay
+  differs at all from their result in the Agency's last `FINALIZED` regular
+  period. There is no threshold. With no such period, or no prior result for
+  the Employee, nothing is compared;
+- missing data blocks: a calculated result of a regular period with no basic
+  salary line;
+- a duplicate blocks: two lines of one result that agree in component, line
+  type, rule version, quantity, rate, amount, and source.
+
+Budget and Accounting review are not Payroll Period statuses. A Budget Officer
+and an Accounting Reviewer shall each record a Payroll Export Checkpoint Review
+against the current Certified Payroll Review Export, in either order, and
+approval shall need both confirmed. A returned review shall move the period
+back to `FOR_REVIEW`, revoke its certification, supersede the export, and
+revoke the other review (#29, #330).
+
 ## PAY-006 Segregation of duties
 
-The system shall support different users for:
+On one Payroll Period a person shall act in at most one of these functions,
+counted across every calculation version of the period (#330):
 
 - preparation;
 - HR certification;
-- budget or fund validation;
-- accounting review;
-- approval;
-- payment or disbursement.
+- Budget review;
+- Accounting review;
+- approval, which includes finalization, void approval, and Payslip release;
+- disbursement, which is recording a Disbursement Outcome.
+
+The system shall refuse a second function. It shall offer no warning mode and
+no override. Returning a payroll for correction, requesting a void, opening a
+Payroll Adjustment, and generating an export assign no function.
+
+There is no subject rule: every officer is an Employee paid in the same period.
+This is a project rule modelled on the monetization contract (#161). No
+national rule on payroll segregation is on file.
 
 ## PAY-007 Payroll details
 
@@ -1103,12 +1321,84 @@ Each employee calculation shall preserve:
 - amount;
 - rule version;
 - employee/employer share;
-- accounting or reporting category;
-- override and reason.
+- accounting or reporting category.
 
-## PAY-008 Finalization
+No user shall override a National Payroll Rule Version or a calculated line
+(#27). A wrong amount is corrected at its source, or after finalization
+through a Payroll Adjustment (PAY-008).
 
-Finalized payroll lines shall be immutable. Corrections shall use adjustment, supplemental payroll, refund, or void-and-replace workflows.
+## PAY-008 Finalization and correction
+
+Finalized payroll lines shall be immutable. A finalized payroll shall be
+corrected only by a Payroll Adjustment or by void-and-replace (#330,
+[ADR 0016](adr/0016-payroll-corrections-are-recalculated-differences.md)).
+
+A Payroll Adjustment is Payroll's recalculation of one Employee's result for
+one past Payroll Period, kept as the line-by-line difference. No user shall
+enter its amount. A positive difference is additional pay, and a negative one
+is a recovery. An adjustment opens:
+
+- when a source module corrects a Payroll Input that a finalized payroll
+  consumed;
+- when a period that left an Employee out under a Payroll Hold is finalized;
+- when an authorized user asks for a recalculation after a retroactive
+  National Payroll Rule Version or Personnel fact, with a reason, for one
+  finalized period and one Employee or all of its Employees.
+
+Payroll shall never open a recalculation on its own. The next regular Payroll
+Period shall carry every open adjustment as Payroll Lines linked to it, compute
+the difference in its own calculation, and take it through its own review
+chain. An adjustment has no separate approval. A special Payroll Period may
+name adjustments as its content to pay positive ones earlier; this is the
+supplemental payroll.
+
+An Employee under a Payroll Hold shall be paid the held month as an adjustment
+against an empty original, calculated for the held month's dates, rules, and
+salary. A hold does not carry over to the next period. An Employee with no pay
+in the carrying period, such as a separated Employee, shall get a Payroll
+Employee Result that holds only the adjustment lines.
+
+A negative adjustment is an overpayment the Employee must return (#661,
+[authorities](research/salary-overpayment-recovery-authorities.md)). The Agency
+shall not deduct it from later salary on its own order. A Payroll Period shall
+deduct it only for an obligation decreed in a final and executory decision of
+the Commission on Audit (COA), and then:
+
+- the whole amount, or the monthly amount COA approved when the Employee asked
+  to pay by installment. Payroll shall compute no schedule;
+- after obligations to the BIR, PhilHealth, GSIS, and HDMF;
+- never below the net-take-home floor of the General Appropriations Act in
+  force for the period.
+
+What a period cannot take stays owed. An Employee with no later pay shall not
+be collected from through payroll, and GSIS benefits and retirement pay are
+never applied. LingkodHR records no cash collection.
+
+No authority found settles four points, and each blocks part of #648: whether
+the Employee's written consent alone allows a deduction, the date a
+COA-decreed obligation is incurred for the priority order, the installment
+schedule in force, and the FY 2027 deduction list and floor. No authority
+found addresses negative net pay; a recovery never produces it. By the
+developer's ruling, negative net pay is a blocking exception (#623). Until #648
+is built, a negative adjustment shall stay open and reported, and no period
+shall carry it.
+
+A source module corrects an effect it posted by asking Payroll to withdraw the
+Payroll Input. A pending input shall be cancelled, and a replacement is a new
+linked input. A period that already calculated with it and is past `DRAFT`
+shall get a blocking exception until it is returned and recalculated. An input
+that a finalized payroll consumed shall stay unchanged and open a Payroll
+Adjustment. An Attendance adjustment publication needs none of this, because
+the next period consumes its delta facts (ADR 0014).
+
+A payroll shall be voided only when the whole payroll is wrong and no money has
+moved. A void shall be refused when the Agency has a later regular period that
+is not `VOIDED`, or when any Payment Instruction of the period has `SUBMITTED`,
+`ACCEPTED`, or `SETTLED` as its latest Disbursement Outcome. One person shall
+request it with a reason and a supporting Document Version, and a different
+person shall approve it. The voided payroll stays readable, its sources are
+released, its Payslips and exports are superseded, and a new regular period for
+the same month replaces it through the normal workflow.
 
 ## PAY-009 Outputs
 
@@ -1120,10 +1410,47 @@ The system shall produce:
 - agency and employee contribution summaries;
 - loan-remittance summaries;
 - tax summaries;
-- bank or payment export;
+- the Payment Export and its Payment Instructions (#28);
+- the Certified Payroll Review Export (#29);
+- the Finalized Payroll Accounting Support Export (#29);
 - funding and cost-center summaries;
 - accounting-support schedules;
 - variance and exception reports.
+
+Every output is LingkodHR's own Printable System View or Structured Export.
+None is an Exact Versioned Form. The payslip and the payroll register are
+Printable System Views. The deduction register, the remittance schedules, and
+the contribution, loan-remittance, and tax summaries are Structured Exports
+for review. No output shall be labelled as, or claim to conform to, a COA or
+BIR form or an issuer's format: the forms baseline established no universal
+payslip layout (`research/official-forms-security-records-baselines.md` §1.4),
+and the MVP files and remits nothing (PAY-010). Reproducing a named official
+form is a separate decision that needs that form's controlling issuance
+(#617).
+
+A Payslip states one finalized Payroll Employee Result and is not proof of
+payment. The Payroll Approver shall release Payslips by hand, with one command
+for the whole finalized period. Nothing shall release automatically, and
+release shall not wait on Disbursement Outcomes. The Payroll Approver may
+withhold one Payslip that is not yet released, with a reason. Withholding hides
+the Payslip and never stops payment. A Payslip is superseded only when its
+payroll is voided. An Employee shall read only their own released Payslips. No
+national rule on issuing a payslip is on file, so this is a project policy
+(#330).
+
+A Payment Export is a provider-neutral handoff generated only from a FINALIZED
+payroll, with one Payment Instruction for each positive-net-pay Payroll
+Employee result. It claims no bank format, acceptance, or settlement, and
+generating it marks no one paid. The Cashier records each Payment
+Instruction's Disbursement Outcome separately as SUBMITTED, ACCEPTED,
+REJECTED, SETTLED, or RETURNED (#28).
+
+The Certified Payroll Review Export is taken from the certified payroll
+snapshot for budget and accounting review before approval. The Finalized
+Payroll Accounting Support Export is taken from the immutable finalized
+payroll result. Creating or downloading either never asserts that funds were
+validated or obligated, that an accounting entry was posted, or that a
+receiving system accepted the data (#29).
 
 ## PAY-010 Direct filing boundary
 

@@ -29,6 +29,8 @@ import {
   ATTENDANCE_PERIOD_LOCK_ROUTE_CODE,
   ATTENDANCE_PERIOD_RECONCILIATION_SOURCE,
   AttendancePeriodServiceError,
+  type AttendanceDeficitFactsRead,
+  type AttendancePayrollFactsByCutoff,
   type AttendancePayrollFactSummary,
   type AttendancePayrollFactType,
   type AttendancePayrollPublicationDetail,
@@ -41,6 +43,8 @@ import {
   type AttendancePeriodVersionDetail,
   type AttendancePeriodVersionState,
   type AttendancePeriodVersionSummary,
+  type AttendanceWorkDate,
+  type AttendanceWorkDatesByCutoff,
 } from './attendance-periods.types';
 
 const MAX_LIST_LIMIT = 200;
@@ -103,7 +107,7 @@ const daySelect = {
   postedLeaveMinutes: true,
   ctoMinutes: true,
   outsideScheduleMinutes: true,
-  statutoryNightWindowMinutes: true,
+  nightDutyMinutes: true,
 } as const;
 
 type DayRecord = Prisma.AttendanceDayGetPayload<{ select: typeof daySelect }>;
@@ -149,6 +153,7 @@ const DAY_COVERAGE_COLUMNS: Readonly<Record<string, keyof DayRecord>> = {
   TARDINESS: 'lateMinutes',
   UNDERTIME: 'undertimeMinutes',
   ABSENCE: 'absenceMinutes',
+  NIGHT_DUTY: 'nightDutyMinutes',
 };
 
 interface PopulationSources {
@@ -1072,7 +1077,6 @@ export class AttendancePeriodsService {
         factTypeMinutes: payroll.factTypeMinutes,
         expectedMinutes: payroll.expectedMinutes,
         excludedOutsideScheduleMinutes: payroll.excludedOutsideScheduleMinutes,
-        excludedStatutoryNightWindowMinutes: payroll.excludedStatutoryNightWindowMinutes,
       },
     };
   }
@@ -1084,7 +1088,6 @@ export class AttendancePeriodsService {
     factTypeMinutes: Record<AttendancePayrollFactType, number>;
     expectedMinutes: number;
     excludedOutsideScheduleMinutes: number;
-    excludedStatutoryNightWindowMinutes: number;
   } {
     const lines = deriveAttendancePayrollFactLines(memberships.map((row) => payrollSourceDay(row)));
     const factTypeMinutes = summarizeAttendancePayrollFactMinutes(lines);
@@ -1134,10 +1137,6 @@ export class AttendancePeriodsService {
       expectedMinutes,
       excludedOutsideScheduleMinutes: memberships.reduce(
         (total, row) => total + row.attendanceDay.outsideScheduleMinutes,
-        0,
-      ),
-      excludedStatutoryNightWindowMinutes: memberships.reduce(
-        (total, row) => total + row.attendanceDay.statutoryNightWindowMinutes,
         0,
       ),
     };
@@ -1396,6 +1395,258 @@ export class AttendancePeriodsService {
         minutes.get(record.id) ?? 0,
       ),
       reconciliation: parseReconciliation(record.reconciliation),
+    };
+  }
+
+  /**
+   * Leave's read of one publication's TARDINESS and UNDERTIME facts, inside the
+   * caller's Agency transaction (ADR 0012). Each fact carries its Work Date's
+   * expected duty and schedule kind, the earlier facts of the same stable key,
+   * and whether a later publication superseded it. Null when the publication
+   * is not in the Agency.
+   */
+  async deficitFactsInTransaction(
+    transaction: Prisma.TransactionClient,
+    agencyId: string,
+    publicationId: string,
+  ): Promise<AttendanceDeficitFactsRead | null> {
+    const publication = await transaction.attendancePayrollPublication.findFirst({
+      where: { agencyId, id: publicationId },
+      select: { id: true, publicationType: true },
+    });
+    if (!publication) return null;
+    const facts = await transaction.attendancePayrollFact.findMany({
+      where: {
+        agencyId,
+        attendancePayrollPublicationId: publication.id,
+        factType: { in: ['TARDINESS', 'UNDERTIME'] },
+      },
+      orderBy: [{ employeeId: 'asc' }, { workDate: 'asc' }, { stableSourceKey: 'asc' }],
+      select: {
+        id: true,
+        employeeId: true,
+        workDate: true,
+        factType: true,
+        holidayClassification: true,
+        stableSourceKey: true,
+        correctedMinutes: true,
+        priorMinutes: true,
+        attendanceDayId: true,
+        createdAt: true,
+      },
+    });
+    const related = facts.length
+      ? await transaction.attendancePayrollFact.findMany({
+          where: {
+            agencyId,
+            stableSourceKey: { in: [...new Set(facts.map((fact) => fact.stableSourceKey))] },
+            attendancePayrollPublicationId: { not: publication.id },
+          },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          select: { id: true, stableSourceKey: true, createdAt: true },
+        })
+      : [];
+    const days = await transaction.attendanceDay.findMany({
+      where: { agencyId, id: { in: [...new Set(facts.map((fact) => fact.attendanceDayId))] } },
+      select: { id: true, expectedMinutes: true, workScheduleVersionId: true, ruleSnapshot: true },
+    });
+    const dayRuleIdOf = (snapshot: Prisma.JsonValue): string | null => {
+      if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
+      const value = snapshot.dayRuleId;
+      return typeof value === 'string' ? value : null;
+    };
+    const scheduleIds = days.flatMap((day) =>
+      day.workScheduleVersionId ? [day.workScheduleVersionId] : [],
+    );
+    const dayRuleIds = days.flatMap((day) => {
+      const id = dayRuleIdOf(day.ruleSnapshot);
+      return id ? [id] : [];
+    });
+    const [schedules, dayRules] = await Promise.all([
+      transaction.workScheduleVersion.findMany({
+        where: { agencyId, id: { in: scheduleIds } },
+        select: { id: true, scheduleType: true },
+      }),
+      transaction.workScheduleDayRule.findMany({
+        where: { agencyId, id: { in: dayRuleIds } },
+        select: { id: true, ruleType: true },
+      }),
+    ]);
+    const dayById = new Map(days.map((day) => [day.id, day]));
+    const scheduleTypeById = new Map(schedules.map((row) => [row.id, row.scheduleType]));
+    const ruleTypeById = new Map(dayRules.map((row) => [row.id, row.ruleType]));
+    return {
+      publicationId: publication.id,
+      publicationType: publication.publicationType as AttendancePayrollPublicationType,
+      facts: facts.map((fact) => {
+        const day = dayById.get(fact.attendanceDayId);
+        const dayRuleId = day ? dayRuleIdOf(day.ruleSnapshot) : null;
+        const sameKey = related.filter((row) => row.stableSourceKey === fact.stableSourceKey);
+        return {
+          id: fact.id,
+          employeeId: fact.employeeId,
+          workDate: formatDate(fact.workDate),
+          factType: fact.factType as 'TARDINESS' | 'UNDERTIME',
+          holidayClassification: fact.holidayClassification,
+          stableSourceKey: fact.stableSourceKey,
+          correctedMinutes: fact.correctedMinutes,
+          priorMinutes: fact.priorMinutes,
+          expectedMinutes: day?.expectedMinutes ?? 0,
+          scheduleType: day?.workScheduleVersionId
+            ? (scheduleTypeById.get(day.workScheduleVersionId) ?? null)
+            : null,
+          dayRuleType: dayRuleId ? (ruleTypeById.get(dayRuleId) ?? null) : null,
+          earlierFactIds: sameKey
+            .filter((row) => row.createdAt < fact.createdAt)
+            .map((row) => row.id),
+          supersededByLaterFact: sameKey.some((row) => row.createdAt > fact.createdAt),
+        };
+      }),
+    };
+  }
+
+  /**
+   * Payroll's read by cutoff, inside the caller's Agency transaction (ADR
+   * 0014): every publication published at or before `cutoffAt`, oldest first,
+   * their ABSENCE facts with each Work Date's expected duty, and their
+   * NIGHT_DUTY facts. An adjustment publication's facts carry their prior
+   * value, so Payroll takes each as a delta. Payroll decides which facts a
+   * finalized payroll already consumed.
+   */
+  async payrollFactsByCutoffInTransaction(
+    transaction: Prisma.TransactionClient,
+    agencyId: string,
+    cutoffAt: Date,
+  ): Promise<AttendancePayrollFactsByCutoff> {
+    const publications = await transaction.attendancePayrollPublication.findMany({
+      where: { agencyId, publishedAt: { lte: cutoffAt } },
+      orderBy: [{ publishedAt: 'asc' }, { id: 'asc' }],
+      select: { id: true, publicationType: true },
+    });
+    const typeOf = new Map(publications.map((row) => [row.id, row.publicationType]));
+    const facts = publications.length
+      ? await transaction.attendancePayrollFact.findMany({
+          where: {
+            agencyId,
+            attendancePayrollPublicationId: { in: [...typeOf.keys()] },
+            factType: { in: ['ABSENCE', 'NIGHT_DUTY'] },
+          },
+          orderBy: [{ employeeId: 'asc' }, { workDate: 'asc' }, { id: 'asc' }],
+          select: {
+            id: true,
+            attendancePayrollPublicationId: true,
+            employeeId: true,
+            workDate: true,
+            factType: true,
+            correctedMinutes: true,
+            priorMinutes: true,
+            attendanceDay: { select: { expectedMinutes: true } },
+          },
+        })
+      : [];
+    const toFact = (fact: (typeof facts)[number]) => ({
+      id: fact.id,
+      publicationId: fact.attendancePayrollPublicationId,
+      publicationType: typeOf.get(
+        fact.attendancePayrollPublicationId,
+      ) as AttendancePayrollPublicationType,
+      employeeId: fact.employeeId,
+      workDate: formatDate(fact.workDate),
+      correctedMinutes: fact.correctedMinutes,
+      priorMinutes: fact.priorMinutes,
+    });
+    return {
+      publicationIds: publications.map((row) => row.id),
+      absenceFacts: facts
+        .filter((fact) => fact.factType === 'ABSENCE')
+        .map((fact) => ({ ...toFact(fact), expectedMinutes: fact.attendanceDay.expectedMinutes })),
+      nightDutyFacts: facts.filter((fact) => fact.factType === 'NIGHT_DUTY').map(toFact),
+    };
+  }
+
+  /**
+   * Payroll's read of the Work Dates from `from` through `to`, inside the
+   * caller's Agency transaction: the dates of every Attendance Period with a
+   * publication at or before `cutoffAt`, and each Employee's current minutes
+   * by fact type on them. A fact's latest publication by then gives its value,
+   * so an adjustment's corrected minutes replace the original's.
+   */
+  async payrollWorkDatesByCutoffInTransaction(
+    transaction: Prisma.TransactionClient,
+    agencyId: string,
+    cutoffAt: Date,
+    from: string,
+    to: string,
+  ): Promise<AttendanceWorkDatesByCutoff> {
+    const rangeFrom = new Date(`${from}T00:00:00.000Z`);
+    const rangeTo = new Date(`${to}T00:00:00.000Z`);
+    const publications = await transaction.attendancePayrollPublication.findMany({
+      where: {
+        agencyId,
+        publishedAt: { lte: cutoffAt },
+        attendancePeriodVersion: {
+          attendancePeriod: { dateFrom: { lte: rangeTo }, dateTo: { gte: rangeFrom } },
+        },
+      },
+      orderBy: [{ publishedAt: 'asc' }, { id: 'asc' }],
+      select: {
+        id: true,
+        attendancePeriodVersion: {
+          select: { attendancePeriod: { select: { dateFrom: true, dateTo: true } } },
+        },
+      },
+    });
+    const order = new Map(publications.map((row, index) => [row.id, index]));
+    const facts = publications.length
+      ? await transaction.attendancePayrollFact.findMany({
+          where: {
+            agencyId,
+            attendancePayrollPublicationId: { in: [...order.keys()] },
+            workDate: { gte: rangeFrom, lte: rangeTo },
+          },
+          select: {
+            attendancePayrollPublicationId: true,
+            employeeId: true,
+            workDate: true,
+            factType: true,
+            stableSourceKey: true,
+            correctedMinutes: true,
+          },
+        })
+      : [];
+    const latest = new Map<string, (typeof facts)[number]>();
+    for (const fact of facts) {
+      const held = latest.get(fact.stableSourceKey);
+      if (
+        !held ||
+        order.get(fact.attendancePayrollPublicationId)! >
+          order.get(held.attendancePayrollPublicationId)!
+      ) {
+        latest.set(fact.stableSourceKey, fact);
+      }
+    }
+    const workDates = new Map<string, AttendanceWorkDate>();
+    for (const fact of latest.values()) {
+      const workDate = formatDate(fact.workDate);
+      const key = `${fact.employeeId}|${workDate}`;
+      const day = workDates.get(key) ?? { employeeId: fact.employeeId, workDate, minutes: {} };
+      const factType = fact.factType as AttendancePayrollFactType;
+      day.minutes[factType] = (day.minutes[factType] ?? 0) + fact.correctedMinutes;
+      workDates.set(key, day);
+    }
+    const coveredDates = new Map<string, { from: string; to: string }>();
+    for (const { attendancePeriodVersion } of publications) {
+      const period = attendancePeriodVersion.attendancePeriod;
+      const range = { from: formatDate(period.dateFrom), to: formatDate(period.dateTo) };
+      coveredDates.set(`${range.from}|${range.to}`, range);
+    }
+    return {
+      coveredDates: [...coveredDates.values()].sort((a, b) => (a.from < b.from ? -1 : 1)),
+      workDates: [...workDates.values()].sort((a, b) =>
+        a.employeeId === b.employeeId
+          ? a.workDate.localeCompare(b.workDate)
+          : a.employeeId.localeCompare(b.employeeId),
+      ),
     };
   }
 
@@ -1702,6 +1953,7 @@ function payrollSourceDay(row: MembershipRecord): PayrollFactSourceDay {
     attendanceDayId: row.attendanceDayId,
     employeeId: row.attendanceDay.employeeId,
     workDate: formatDate(row.attendanceDay.workDate),
+    nightDutyMinutes: row.attendanceDay.nightDutyMinutes,
     segments: row.attendanceDay.segments.map((segment) => ({
       dutyRelation: segment.dutyRelation,
       coverageType: segment.coverageType,

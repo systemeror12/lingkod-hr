@@ -427,6 +427,8 @@ CREATE TABLE attendance_days (
   cto_minutes integer NOT NULL DEFAULT 0 CHECK (cto_minutes >= 0),
   outside_schedule_minutes integer NOT NULL DEFAULT 0 CHECK (outside_schedule_minutes >= 0),
   statutory_night_window_minutes integer NOT NULL DEFAULT 0 CHECK (statutory_night_window_minutes >= 0),
+  night_duty_minutes integer NOT NULL DEFAULT 0
+    CHECK (night_duty_minutes >= 0 AND night_duty_minutes <= statutory_night_window_minutes),
   calculation_version integer NOT NULL DEFAULT 1 CHECK (calculation_version > 0),
   rule_snapshot jsonb NOT NULL,
   is_current boolean NOT NULL DEFAULT true,
@@ -587,6 +589,8 @@ Add a no-overlap exclusion constraint for Attendance Day Segments within one cal
 Segment boundaries are whole minutes, while Attendance Event and Attendance Context timestamps keep their seconds. Calculation counts Fully Covered Minutes (ADR 0005): a timed interval starts at the first whole minute at or after its raw start and ends at the last whole minute at or before its raw end, so no segment starts before or ends after its raw source. `rule_snapshot.minuteRule` records `FULLY_COVERED_MINUTE`, and the input fingerprint includes it.
 
 An overnight calculation remains one Attendance Day under the beginning-local-date Work Date, while each segment keeps the holiday classification of its actual local calendar date. Complete events on a rest day create `UNSCHEDULED_SERVICE` with no deficit minutes.
+
+The statutory night window runs from 18:00 to 06:00 of the next day in the Work Schedule Version's time zone (RA No. 11701; CSC-DBM-GCG JC No. 1, s. 2023). `statutory_night_window_minutes` counts every worked minute in it; `night_duty_minutes` counts only worked minutes inside expected duty, so scheduled breaks, outside-schedule service, and minutes on a Non-Working Holiday after midnight stay out. A Day with worked night-window minutes records the window in its input fingerprint, so a Day calculated under the former 22:00 start reads stale until recalculated; a Day without such minutes keeps its fingerprint (#659).
 
 A Non-Working Holiday (`REGULAR_HOLIDAY`, `SPECIAL_NON_WORKING`, `LOCAL_HOLIDAY`, or `WORK_SUSPENSION`) removes expected duty for the minutes on its actual calendar date, so an overnight shift loses only the portion after midnight on the holiday. Service rendered there is recorded like rest-day service: `OUTSIDE_SCHEDULE` worked minutes and `UNSCHEDULED_SERVICE`, with no deficit, premium, overtime, or credit. `SPECIAL_WORKING` keeps ordinary duty. The rule is fixed and shared with Leave's working-day count; Work Schedule Versions carry no holiday setting (ADR 0006). A partial-day work suspension is recorded as Attendance Context, not as a `WORK_SUSPENSION` entry. Outside-schedule and statutory-night-window totals remain factual candidates, not compensation decisions.
 
@@ -812,7 +816,8 @@ CREATE TABLE attendance_payroll_facts (
   work_date date NOT NULL,
   fact_type text NOT NULL CHECK (fact_type IN (
     'EXPECTED','WORKED','OFFICIAL_BUSINESS','OFFICIAL_TRAVEL','TRAINING',
-    'APPROVED_ABSENCE','POSTED_LEAVE','CTO','TARDINESS','UNDERTIME','ABSENCE'
+    'APPROVED_ABSENCE','POSTED_LEAVE','CTO','TARDINESS','UNDERTIME','ABSENCE',
+    'NIGHT_DUTY'
   )),
   holiday_classification text,
   stable_source_key text NOT NULL,
@@ -837,7 +842,7 @@ CREATE TABLE attendance_payroll_facts (
 
 Attendance Period Lock must atomically validate Attendance Period Reconciliation, set the approved version to `LOCKED`, set an initially open stable period to `FINALIZED`, create one DTR per covered Employee, create exactly one idempotent publication, and append audit and outbox events. Any failure leaves the version `APPROVED` and creates none of those outputs.
 
-An adjustment publication contains only changed facts and records prior, corrected, and nonnegative directional difference values. It never edits or retracts the original publication, assigns money or rates, or selects the payroll period that consumes the difference. Posted leave is retained as attendance provenance while Leave owns its payroll effect. Outside-schedule and statutory-night-window minutes do not enter these publications.
+An adjustment publication contains only changed facts and records prior, corrected, and nonnegative directional difference values. It never edits or retracts the original publication, assigns money or rates, or selects the payroll period that consumes the difference. Posted leave is retained as attendance provenance while Leave owns its payroll effect. Each Attendance Day with `night_duty_minutes` publishes one `NIGHT_DUTY` fact with no holiday classification; reconciliation refuses a lock when it exceeds the Day total, and a changed night-duty quantity appears in an adjustment publication like any other fact. Outside-schedule minutes, night ones included, do not enter these publications.
 
 ---
 
@@ -1035,6 +1040,131 @@ return, invalidation, or supersession releases them. A partial approval may
 release one commitment and create a linked successor only when the successor is
 in the same account and has a smaller quantity. Other replacement requires a new
 Leave Application Version and recertification.
+
+### Attendance Deficit Charges
+
+```sql
+CREATE TABLE attendance_deficit_charges (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  agency_id uuid NOT NULL REFERENCES agencies(id) ON DELETE RESTRICT,
+  employee_id uuid NOT NULL,
+  attendance_payroll_fact_id uuid NOT NULL,
+  work_date date NOT NULL,
+  deficit_type text NOT NULL CHECK (deficit_type IN ('TARDINESS','UNDERTIME')),
+  deficit_minutes integer NOT NULL CHECK (deficit_minutes BETWEEN 0 AND 480),
+  expected_minutes integer NOT NULL CHECK (expected_minutes = 480),
+  leave_account_id uuid NOT NULL,
+  policy_version_id uuid NOT NULL,
+  converted_quantity numeric(12,4) NOT NULL CHECK (converted_quantity >= 0),
+  charged_quantity numeric(12,4) NOT NULL CHECK (charged_quantity >= 0),
+  unpaid_quantity numeric(12,4) NOT NULL CHECK (unpaid_quantity >= 0),
+  leave_ledger_entry_id uuid,
+  payroll_input_id uuid,
+  supersedes_charge_id uuid,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (converted_quantity = charged_quantity + unpaid_quantity),
+  CHECK (converted_quantity = round(converted_quantity, 3)
+         AND charged_quantity = round(charged_quantity, 3)),
+  CHECK ((charged_quantity > 0) = (leave_ledger_entry_id IS NOT NULL)),
+  CHECK ((unpaid_quantity > 0) = (payroll_input_id IS NOT NULL)),
+  FOREIGN KEY (agency_id, employee_id)
+    REFERENCES employees (agency_id, id),
+  FOREIGN KEY (agency_id, attendance_payroll_fact_id)
+    REFERENCES attendance_payroll_facts (agency_id, id),
+  FOREIGN KEY (agency_id, leave_account_id)
+    REFERENCES leave_accounts (agency_id, id),
+  FOREIGN KEY (agency_id, policy_version_id)
+    REFERENCES leave_policy_versions (agency_id, id),
+  FOREIGN KEY (agency_id, leave_ledger_entry_id)
+    REFERENCES leave_ledger_entries (agency_id, id),
+  FOREIGN KEY (agency_id, payroll_input_id)
+    REFERENCES payroll_inputs (agency_id, id),
+  FOREIGN KEY (agency_id, supersedes_charge_id)
+    REFERENCES attendance_deficit_charges (agency_id, id) ON DELETE RESTRICT,
+  UNIQUE (agency_id, attendance_payroll_fact_id),
+  UNIQUE (agency_id, supersedes_charge_id),
+  UNIQUE (agency_id, id)
+);
+```
+
+An Attendance Deficit Charge is Leave's immutable record of one `TARDINESS` or
+`UNDERTIME` Attendance Payroll Fact (#329,
+[ADR 0012](../../adr/0012-charge-each-attendance-deficit-fact-once.md)). Leave
+creates it after an Attendance Period Lock or Locked Attendance Adjustment,
+reading the publication through Attendance's application service. `ABSENCE`
+facts get no charge.
+
+The consumer runs in the API process, on start and five minutes after each
+pass (#340). `attendance_deficit_charge_agencies()` is a SECURITY DEFINER
+function that returns the Agencies with an `ATTENDANCE_PERIOD_LOCKED` outbox
+event, through an owner-only policy on `outbox_events`, as `coc_expiries_due`
+does. Under each Agency's context the consumer charges every publication with
+a `TARDINESS` or `UNDERTIME` fact that has no charge and that no later
+publication replaced. A Locked Attendance Adjustment writes no outbox event of
+its own, so the consumer finds its publication the same way; a Locked
+Attendance Adjustment only exists in an Agency that already locked. Holders of
+`leave.deficit_charges.run` rerun one publication by hand, and
+`leave.deficit_charges.read` reads its charges and uncharged facts.
+
+`converted_quantity` is the fact's minutes through CSC MC No. 41, s. 1998,
+Table II: the whole-hours row plus the remaining-minutes row, at three decimal
+places. The table is fixed in code with its authority reference and is
+transcribed in
+[the leave research](../../research/authoritative-leave-credit-and-mandatory-leave-rules.md).
+The charge is made only when `expected_minutes` is 480, the only duty Table II
+covers, and a vacation Leave Policy Version and Leave Account apply on the Work
+Date. Otherwise no row is written. The fact stays uncharged with its reason: a
+compressed-workweek day of 600 expected minutes (MC 6 s. 2026 §V.B.2.6 states no
+divisor for late or undertime), a part-time day (MC 41 Rule XVI §2 states an
+annual proportion only), a flexible-hours tardiness or undertime fact (MC 41
+§30 covers absence incurred), or another duty. A rerun charges it once a
+decision names the rule (#654).
+
+The reason codes are `COMPRESSED_WORKWEEK_DAY` (a `COMPRESSED` Work Schedule
+Version and 600 expected minutes), `FLEXIBLE_HOURS_DEFICIT` (a `FLEXIBLE` Work
+Schedule Version or Day Rule, at any expected duty, since §30 converts absence
+only), `EXPECTED_DUTY_NOT_480` (any other duty, part-time included, since
+Attendance records no part-time marker), `NO_VACATION_LEAVE_ACCOUNT` (no
+`ACTIVE` vacation Leave Account open on the Work Date), and
+`NO_VACATION_POLICY_VERSION`. A fact whose gap is resolved but whose charge
+has not run, or whose last run Payroll refused, reports `NOT_YET_CHARGED` or
+the refusal's code. A fact that a later publication replaced is not owed, and
+a zero-minute fact with no earlier charge is not owed either.
+
+Under the vacation Leave Account lock, and in Work Date order for the Employee,
+the service computes available credits as the posted balance as of the Work
+Date, or the current posted balance when lower, less active commitments.
+`charged_quantity` is the part they cover, floored to Table II's thousandths,
+posted as one ledger entry whose source is the charge (`source_type`
+`ATTENDANCE_DEFICIT_CHARGE`, posting key `CHARGE`), whose quantity is the
+negated charged part, and whose `effective_date` is the Work Date. The
+"current posted balance" counts entries effective through today in
+Asia/Manila. The ledger writes also re-evaluate the Employee's Mandatory Leave
+Assessments, as every vacation posting does. `unpaid_quantity` is the Unpaid Deficit
+Remainder. Leave obtains one Payroll Input for it through Payroll's application
+service in the same transaction and stores the returned identifier. The
+quantity sent is `unpaid_quantity` in days with the fact, minutes, and
+conversion as provenance, never a rate or amount. A `REJECTED` or
+`RETRYABLE_FAILURE` answer rolls back that Employee's charges.
+
+For each changed fact in an adjustment publication, the service reverses the
+earlier charge's ledger entry and writes a successor charge from the corrected
+minutes with `supersedes_charge_id` set, decided against the credits available
+then. The reversal's source is the successor charge, with posting key
+`REVERSAL`, on the earlier entry's account and Work Date. Payroll receives the
+correction through its withdrawal contract (payroll-schema.md §4): Leave
+withdraws the earlier charge's Payroll Input, which becomes `CANCELLED`, and a
+successor remainder is a new input whose `replaces_payroll_input_id` names it.
+A consumed input cannot be withdrawn until #650, so Payroll answers
+`RETRYABLE_FAILURE` and the Employee's charges roll back. Nothing else changes
+a charge: later ledger entries never reopen it.
+
+Attach the immutable mutation-prevention trigger to `attendance_deficit_charges`,
+and an insert guard requiring a successor to name a charge of the same Employee,
+Work Date, and deficit type. `hris_app` holds `SELECT, INSERT` under the Agency
+policy with forced RLS. Migration 0155 also grants `hris_app` `UPDATE` on
+`payroll_inputs` under an Agency policy, which the withdrawal needs; the
+existing mutation guard still allows only `PENDING` to `CANCELLED` there.
 
 ---
 
@@ -1465,11 +1595,15 @@ CREATE TABLE leave_cancellation_effects (
   effect_kind text NOT NULL
     CHECK (effect_kind IN (
       'COMMITMENT_RELEASE','LEDGER_REVERSAL','LEDGER_REPLACEMENT',
-      'ATTENDANCE_CORRECTION','PAYROLL_CORRECTION'
+      'ATTENDANCE_CORRECTION','ATTENDANCE_LOCKED_CORRECTION',
+      'PAYROLL_CORRECTION','PAYROLL_REPLACEMENT'
     )),
   effect_key citext NOT NULL CHECK (btrim(effect_key::text) <> ''),
   owner_record_id uuid NOT NULL,
   owner_status citext NOT NULL CHECK (btrim(owner_status::text) <> ''),
+  payroll_adjustment_id uuid,
+  CHECK ((payroll_adjustment_id IS NOT NULL)
+         = (effect_kind = 'PAYROLL_CORRECTION' AND owner_status = 'DEFERRED')),
   FOREIGN KEY (agency_id, leave_cancellation_id)
     REFERENCES leave_cancellations (agency_id, id),
   UNIQUE (leave_cancellation_id, effect_key),
@@ -1556,6 +1690,22 @@ application projection, and appends Audit Events and outbox records, or rolls
 back all authoritative changes. Stable effect keys make retries return existing
 results.
 
+Of the allocation kinds, only `LEAVE_WITHOUT_PAY` needs a Payroll Input
+(#328). For each such line Leave asks Payroll's application service for one
+input inside the posting transaction, keyed by the line's effect key with
+`:payroll`, and records the returned identifier as a `PAYROLL_INPUT` effect.
+Leave sends the line's quantity, its first Work Date, and a payload of the day
+quantity on each Work Date with its provenance (version, allocation line,
+Approval Decision, policy version, unit), never an amount (payroll-schema.md
+§4). Working dates come from the line's frozen Leave Calculation Segment. A
+line places only when it is every counted date of its range, one day each; the
+unpaid excess of a charged segment, or a minute or source-defined unit, is
+refused with `LEAVE_POSTING_PAYROLL_WORK_DATES_UNPLACED`, because no source
+says which dates are the unpaid ones. A `REJECTED` answer fails the posting
+with `LEAVE_POSTING_PAYROLL_REJECTED` and a `RETRYABLE_FAILURE` answer with
+`LEAVE_POSTING_PAYROLL_RETRYABLE`, each naming Payroll's reason. Either rolls
+back the whole posting and leaves the application `APPROVED`.
+
 A Leave Cancellation is requested while the application is `APPROVED` or
 `POSTED`; `prior_status` records which, so a rejection returns the application
 to that exact state and preserves every original record. Requesting creates an
@@ -1600,8 +1750,31 @@ Attendance Period covers the input's dates, Attendance instead accepts a
 `FOR_AUTHORIZATION`. The locked records stay unchanged until a different HR
 Administrator authorizes it. A missing `ATTENDANCE_CORRECTION_POSTED_LEAVE`
 route or other Attendance refusal fails the command with
-`LEAVE_CANCELLATION_ATTENDANCE_REFUSED`. Payroll handoffs belong to M4; leave posted before M4 carries
-no Payroll Input.
+`LEAVE_CANCELLATION_ATTENDANCE_REFUSED`.
+
+A cancelled line with a `PAYROLL_INPUT` posting effect also asks Payroll, in
+the same command, to withdraw that input by the correction key
+`leave-cancellation:<cancellation>:<line>:payroll` (#228; payroll-schema.md
+§4). Payroll decides by the input's state, and Leave records its answer as a
+`PAYROLL_CORRECTION` effect whose key is the correction key and whose owner is
+the input: `WITHDRAWN` when Payroll cancelled a `PENDING` input, which also
+blocks each live payroll that used it, or `DEFERRED` when a finalized payroll
+consumed it, with `payroll_adjustment_id` naming the Payroll Adjustment that
+holds the withdrawal. An adjustment can hold several lines' corrections, so it
+is a column, not an owner record. A retained quantity is placed on its Work
+Dates as at posting and accepted as a new input that replaces the withdrawn
+one, under source key `...:payroll-replacement`, source type
+`LeaveCancellation`, and the cancellation's identifier; the
+`PAYROLL_REPLACEMENT` effect names it with owner status `ACCEPTED`. Migration
+0203 guards both kinds against Payroll's own record: the withdrawn input
+carries the effect key, or its adjustment cause does, and the replacement
+input names this cancellation. Leave never writes payroll tables. A
+`RETRYABLE_FAILURE` answer fails the command as a retryable
+`LEAVE_CANCELLATION_PAYROLL_RETRYABLE`, and a `REJECTED` answer, or retained
+dates that cannot be placed, as a blocking `LEAVE_CANCELLATION_PAYROLL_REJECTED`
+or `LEAVE_CANCELLATION_PAYROLL_WORK_DATES_UNPLACED`. Each rolls back every
+effect, so the cancellation stays approved and the posting and its input stay
+in force.
 
 A cancellation scope names the exact cancelled dates within one approval
 allocation line. A scope covering the whole line cancels its full quantity. A
@@ -1888,6 +2061,14 @@ Payroll validates the input identifier across the Agency boundary because its
 table belongs to the Payroll schema. Missing authority for valuation date,
 allocation, salary components, or rounding blocks posting rather than invoking a
 default.
+
+Payroll's owning service is the Payroll Input inbox: Leave posts one
+`MONETIZATION_EARNING` input keyed by the posting key, with the approved
+quantities and provenance only, and Payroll values it (payroll-schema.md §4,
+#339). `monetization_postings.payroll_input_id` names that `payroll_inputs`
+row. A Monetization Adjustment withdraws the posted input with its adjustment
+key and, when it retains credits, posts a valued replacement in the same
+transaction (payroll-schema.md §4, #357).
 
 An applied Monetization Adjustment must receive Payroll's accepted cancellation,
 replacement, or linked adjustment before it writes exact ledger reversals and

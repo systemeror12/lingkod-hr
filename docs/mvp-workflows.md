@@ -357,9 +357,9 @@ flowchart TD
     AJ -- Yes --> XA
 ```
 
-An ordinary daytime DTR presents semantic events through the familiar AM In, AM Out, PM In, and PM Out slots. Overnight duty remains one Work Date beginning on the local date of `TIME_IN`; its view uses duty and break labels with actual dates and times. A preview is explicitly unfinalized. Each lock creates separately retained Finalized Daily Time Records and an idempotent Attendance Payroll Publication. A locked correction produces successor Attendance Day and Attendance Period Versions, corrected DTRs, and a delta publication without changing the predecessor.
+An ordinary daytime DTR presents semantic events through the familiar AM In, AM Out, PM In, and PM Out slots. Overnight duty remains one Work Date beginning on the local date of `TIME_IN`; its view uses duty and break labels with actual dates and times. A preview is explicitly unfinalized. Each lock creates separately retained Finalized Daily Time Records and an idempotent Attendance Payroll Publication. A locked correction produces successor Attendance Day and Attendance Period Versions, corrected DTRs, and a delta publication without changing the predecessor. Leave charges each publication's tardiness and undertime facts to vacation leave (WF-008).
 
-Complete events on a rest day create Unscheduled Service, not approved overtime or COC. Outside-schedule and statutory-night-window minutes remain separate factual candidate-hours handoffs to Phase 8. No biometric import exists in MVP.
+Complete events on a rest day create Unscheduled Service, not approved overtime or COC. Worked expected-duty minutes between 18:00 and 06:00 publish at lock as a night-duty fact. Outside-schedule minutes, night ones included, remain separate factual candidate-hours handoffs to Phase 8. No biometric import exists in MVP.
 
 ---
 
@@ -422,7 +422,9 @@ evidenced route provides otherwise.
 
 Posting is a separate atomic Leave-owned command. It uses stable effect keys and
 owning application services to create every required ledger, Attendance, and
-Payroll effect. An authoritative failure rolls back the command and leaves the
+Payroll effect. Each leave-without-pay line becomes one Payroll Input carrying
+its day quantity on each Work Date. An authoritative failure, including a
+rejected or retryable Payroll answer, rolls back the command and leaves the
 application approved for retry. Notifications and document delivery use the
 outbox after commit.
 
@@ -480,6 +482,42 @@ the Agency for a new year. The Leave workspace prompts the Employee; Phase 7
 sends no notification. An assessment never posts forfeiture, and Phase 7 does
 not post forfeiture at all, so the section 25 exigency cancellation and
 retirement or resignation exceptions are not evaluated.
+
+### Tardiness and undertime charges
+
+```mermaid
+flowchart TD
+    A[Attendance Period Lock or Locked Attendance Adjustment writes its outbox event] --> B[Leave reads the publication's TARDINESS and UNDERTIME facts through Attendance]
+    B --> C{Adjustment publication?}
+    C -- Yes --> D[Reverse the earlier charge's ledger entry for each changed fact]
+    C -- No --> E{Expected duty is 480 minutes, and a vacation policy and account apply?}
+    D --> E
+    E -- No --> F[Leave the fact uncharged with its reason]
+    E -- Yes --> G[Convert minutes through MC41 Table II]
+    G --> H[Lock the vacation Leave Account and compute available credits]
+    H --> I[Post one negative ledger entry for the covered part]
+    I --> J{Unpaid Deficit Remainder?}
+    J -- Yes --> K[Send one Payroll Input through Payroll's application service]
+    J -- No --> L[Record the Attendance Deficit Charge]
+    K --> L
+    F --> M[Payroll raises a blocking exception for that Employee]
+```
+
+Leave charges each `TARDINESS` or `UNDERTIME` Attendance Payroll Fact once, in
+Work Date order, with no human step (MC41 section 34;
+[ADR 0012](adr/0012-charge-each-attendance-deficit-fact-once.md)). Available
+credits are the vacation Leave Account's posted balance as of the Work Date, or
+its current posted balance when lower, less active Leave Credit Commitments.
+The charge, its ledger entry, its Payroll Input, and its Audit Events commit
+together for an Employee or not at all, and a retry returns the existing
+charge. `ABSENCE` facts are never charged (section 50), and sick leave is never
+charged: undertime for health reasons is an ordinary sick Leave Application
+over those hours. A charge is decided once; only an adjustment publication
+reverses and replaces it. A fact Leave cannot convert stays uncharged with its
+reason until a rerun finds the missing authority or account. Only Work Dates
+with 480 expected minutes convert through Table II. Compressed-workweek days of
+600 minutes, part-time days, and flexible-hours tardiness or undertime facts stay
+uncharged until a decision names their rule (#654).
 
 ### Leave monetization
 
@@ -558,7 +596,7 @@ flowchart TD
     I --> J{Certifier certifies?}
     J -- No --> N[Record reason; NOT_CERTIFIED]
     J -- Yes --> K{Method}
-    K -- Overtime pay --> L[Payroll Input, refused until Payroll supports it]
+    K -- Overtime pay --> L[Same transaction sends Certified Overtime Hours to Payroll as a Payroll Input]
     K -- COC --> M1[HR prepares monthly Certificate of COC Earned]
     M1 --> M2[Approving Official approves certificate]
     M2 --> M[COC module credits COC, applying ratio, caps, and validity]
@@ -578,13 +616,14 @@ Claimed, authorized, actual, certified, credited, used, and paid values are stor
 
 ```mermaid
 flowchart TD
-    A[Create payroll period] --> B[Set personnel profile, cutoff, and payment date]
-    B --> C[Snapshot salary schedule, contribution rules, and payroll configuration]
-    C --> D[Collect active service and salary-grade data]
-    D --> E[Collect locked DTR, leave, OT pay, monetization, and adjustments]
+    A[Create regular or special payroll period] --> B[Set cutoff and payment date]
+    B --> B2[Wait for the cutoff]
+    B2 --> G[Set CALCULATING and queue payroll job]
+    G --> C[Snapshot rule versions, applicability, and authorized inputs]
+    C --> D[Read salary facts from Personnel]
+    D --> E[Collect unconsumed Payroll Inputs and attendance facts up to the cutoff]
     E --> F[Collect GSIS, PhilHealth, Pag-IBIG, tax, loan, and agency deductions]
-    F --> G[Set CALCULATING and queue payroll job]
-    G --> H[Calculate basic salary and authorized compensation]
+    F --> H[Calculate basic salary and authorized compensation]
     H --> I[Calculate absence, tardiness, undertime, and leave effects]
     I --> J[Calculate contributions, taxes, loans, and other deductions]
     J --> K[Calculate employee and employer shares]
@@ -592,41 +631,107 @@ flowchart TD
     L --> M[Run variance, negative-pay, missing-data, and duplicate checks]
     M --> N{Blocking exception?}
     N -- Yes --> O[Return to payroll preparer]
-    O --> P[Correct source or create authorized adjustment]
+    O --> P[Correct the source, move the cutoff, or hold the Employee out]
     P --> G
     N -- No --> Q[Set FOR_REVIEW]
     Q --> R[HR certifies personnel and attendance inputs]
-    R --> S[Budget or fund check where required]
-    S --> T[Accounting or payroll reviewer reconciles]
-    T --> U{Review complete?}
-    U -- No --> O
-    U -- Yes --> V[Route to authorized approver]
+    R --> R2[Set CERTIFIED and generate the Certified Payroll Review Export]
+    R2 --> S[Budget Officer records the funding checkpoint review]
+    R2 --> T[Accounting Reviewer records the accounting checkpoint review]
+    S --> U{Both reviews confirmed?}
+    T --> U
+    U -- A review is returned --> Q
+    U -- Yes --> V[Route to the Payroll Approver]
     V --> W{Approved?}
-    W -- No --> O
+    W -- No --> Q
     W -- Yes --> X[Set APPROVED]
     X --> Y[Finalization transaction verifies unchanged approved version]
-    Y --> Z{Verification passed?}
+    Y --> Y2[Recheck that every source is still unconsumed]
+    Y2 --> Z{Verification passed?}
     Z -- No --> Q
-    Z -- Yes --> AA[Set FINALIZED and make payroll lines immutable]
-    AA --> AB[Generate payslips, registers, and remittance schedules]
-    AB --> AC[Queue PDF generation and employee notification]
+    Z -- Yes --> AA[Set FINALIZED, mark sources consumed, and make payroll lines immutable]
+    AA --> AB[Post the Payroll Adjustments it carried and open one for each held Employee]
+    AB --> AC[Generate Payslips, registers, and remittance schedules]
+    AC --> AD[Payroll Approver releases the period's Payslips]
+    AD --> AE[Notify each Employee]
 ```
+
+Payroll deducts salary for tardiness and undertime only from the Unpaid Deficit
+Remainder that Leave sends as a Payroll Input, and reads `ABSENCE` facts from
+Attendance. It never deducts tardiness or undertime from Attendance Payroll
+Facts. An Employee whose tardiness and undertime facts in a consumed publication
+are not all charged raises a blocking exception.
+
+A regular Payroll Period covers one calendar month, and an Agency has one open
+at a time (ADR 0015). A special Payroll Period pays only the components it
+names and reads no attendance. Each calculation writes a new calculation
+version with its own rule snapshot, and earlier versions are kept.
+
+A calculation uses every Payroll Input accepted, and every Attendance Payroll
+Fact published, at or before the cutoff that no finalized payroll has consumed.
+Finalization consumes them, so a fact that arrives after the cutoff waits for
+the next period (ADR 0014). An Attendance Period that ended before the cutoff
+and is not locked is a warning, not a block.
+
+No blocking exception is waived. The Payroll Preparer fixes its source and
+recalculates, moving the cutoff forward when the fix came after it, or places a
+Payroll Hold that leaves the one affected Employee out of the period. A rule
+version loaded after the snapshot blocks certification of a `FOR_REVIEW` period
+until it is recalculated, and only flags a `CERTIFIED` or `APPROVED` one
+(#328).
+
+Of the checks after the lines are stored, negative net pay, missing data, and
+duplicates block, and a variance against the last finalized regular period
+warns. hris-controls.md §5.20 defines each (#623).
+
+Budget and Accounting review are Payroll Export Checkpoint Reviews on the
+current Certified Payroll Review Export, recorded in either order while the
+period is `CERTIFIED`. A returned review sends the period back to `FOR_REVIEW`
+and revokes the certification, the export, and the other review. From there
+the HR Certifying Officer certifies again or returns the payroll to the Payroll
+Preparer (#29, #330).
+
+On one Payroll Period a person acts in only one function: preparation, HR
+certification, Budget review, Accounting review, approval, or disbursement. A
+second function is refused (#330).
+
+The Payroll Approver releases the period's Payslips by hand. A Payslip is not
+proof of payment, and release does not wait on Disbursement Outcomes (#330).
 
 Correction after finalization:
 
 ```mermaid
 flowchart TD
-    A[Error found after finalization] --> B[Create correction case]
-    B --> C{Correction method}
-    C -- Supplemental or adjustment payroll --> D[Create linked adjustment]
-    C -- Void and replace --> E[Request void approval]
-    E --> F{Approved?}
-    F -- No --> G[Keep original payroll]
-    F -- Yes --> H[Mark original VOIDED without deleting it]
-    H --> I[Create replacement payroll]
-    D --> J[Run normal review and approval]
-    I --> J
+    A[Error found after finalization] --> B{Whole payroll wrong, latest regular period, and no payment handed off?}
+    B -- Yes --> C[Request void with a reason and supporting document]
+    C --> D{A different person approves?}
+    D -- No --> E[Keep original payroll]
+    D -- Yes --> F[Mark VOIDED, release its sources, supersede Payslips and exports]
+    F --> G[Create the replacement regular period for the same month]
+    B -- No --> H[Open a Payroll Adjustment for the Employee and past period]
+    H --> I{Positive, and it cannot wait?}
+    I -- Yes --> J[Special period that names adjustments recalculates and carries the difference]
+    I -- No --> K[Next regular period recalculates and carries the difference]
+    G --> L[Run normal review and approval]
+    J --> L
+    K --> L
 ```
+
+A Payroll Adjustment is Payroll's recalculation of one Employee's result for
+one past Payroll Period. No user enters its amount, and it has no approval of
+its own: the period that carries it takes it through the normal review chain
+(ADR 0016). It opens from a source correction on a consumed input, from a
+Payroll Hold when the holding period finalizes, or from an authorized user's
+recalculation request after a retroactive rule or Personnel fact.
+
+A negative adjustment is a recovery. A period deducts it only under a final
+and executory COA decision, after statutory deductions and never below the
+net-take-home floor (#661,
+[authorities](research/salary-overpayment-recovery-authorities.md)). Until
+#648 builds this, it stays open and reported, and no period carries it.
+
+Once any payment has been handed off, a void is refused and every correction
+is a Payroll Adjustment.
 
 ---
 
@@ -789,9 +894,11 @@ Overtime
 - overtime_pay_inputs
 
 Payroll
-- salary_schedules
+- national_payroll_rule_versions
 - pay_components
-- employee_compensation
+- agency_payroll_applicabilities
+- authorized_payroll_component_inputs
+- payroll_inputs
 - payroll_periods
 - payroll_employees
 - payroll_lines
